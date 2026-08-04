@@ -185,7 +185,7 @@ impl App {
                     self.request_full_redraw();
                 }
                 self.state.outer_terminal_focus = Some(true);
-                self.state.mark_active_tab_seen();
+                self.state.finish_pane_focus_transition();
                 true
             }
             crate::raw_input::RawInputEvent::OuterFocusLost => {

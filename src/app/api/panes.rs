@@ -164,7 +164,6 @@ impl App {
         };
 
         self.state.focus_pane_in_workspace(ws_idx, pane_id);
-        self.state.mark_active_tab_seen();
         self.state.settle_terminal_mode_after_focus();
 
         let Some(pane) = self.pane_info(ws_idx, pane_id) else {
@@ -355,8 +354,10 @@ impl App {
             .then_some(PaneFocusDirectionReason::NoNeighbor);
 
         if let Some(target_pane_id) = target {
+            // `focus_pane_in_workspace` already selects the owning tab and
+            // acknowledges the final target; re-selecting the source tab here
+            // would acknowledge that tab's focused pane instead.
             self.state.focus_pane_in_workspace(ws_idx, target_pane_id);
-            self.state.switch_workspace_tab(ws_idx, tab_idx);
             self.state.settle_terminal_mode_after_focus();
         }
         let focused_pane_id = self
@@ -3559,7 +3560,7 @@ mod tests {
     }
 
     #[test]
-    fn api_pane_focus_marks_already_focused_done_pane_seen() {
+    fn api_pane_focus_does_not_acknowledge_while_terminal_is_unfocused() {
         let mut app = app_with_linked_worktree();
         app.state.active = Some(0);
         app.state.selected = 0;
@@ -3589,7 +3590,7 @@ mod tests {
         let ResponseResult::PaneInfo { pane } = success.result else {
             panic!("expected pane info response");
         };
-        assert_eq!(pane.agent_status, crate::api::schema::AgentStatus::Idle);
+        assert_eq!(pane.agent_status, crate::api::schema::AgentStatus::Done);
     }
 
     #[test]

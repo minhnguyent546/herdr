@@ -444,11 +444,6 @@ impl Workspace {
     pub fn switch_tab(&mut self, idx: usize) {
         if idx < self.tabs.len() {
             self.active_tab = idx;
-            if let Some(tab) = self.tabs.get_mut(idx) {
-                for pane in tab.panes.values_mut() {
-                    pane.seen = true;
-                }
-            }
         }
     }
 
@@ -1589,6 +1584,24 @@ mod tests {
             ws.resolved_identity_cwd_from(&terminals, &terminal_runtimes),
             Some(PathBuf::from("/herdr-test/pion"))
         );
+    }
+
+    #[test]
+    fn switching_tabs_preserves_each_panes_seen_state() {
+        let mut ws = Workspace::test_new("test");
+        let tab_idx = ws.test_add_tab(Some("agents"));
+        let focused = ws.tabs[tab_idx].root_pane;
+        ws.tabs[tab_idx].panes.get_mut(&focused).unwrap().seen = false;
+        ws.switch_tab(tab_idx);
+        let sibling = ws.test_split(Direction::Horizontal);
+        ws.tabs[tab_idx].panes.get_mut(&sibling).unwrap().seen = false;
+
+        ws.switch_tab(0);
+        ws.switch_tab(tab_idx);
+
+        assert_eq!(ws.focused_pane_id(), Some(sibling));
+        assert!(!ws.tabs[tab_idx].panes[&focused].seen);
+        assert!(!ws.tabs[tab_idx].panes[&sibling].seen);
     }
 
     #[test]
