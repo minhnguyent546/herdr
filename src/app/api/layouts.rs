@@ -502,6 +502,7 @@ impl App {
         };
         let terminal_ids = self.state.terminal_ids_for_tab(ws_idx, tab_idx);
         let plugin_pane_ids = self.state.pane_ids_for_tab(ws_idx, tab_idx);
+        let previous_focus = self.state.current_pane_focus_target();
         if self
             .state
             .workspaces
@@ -511,6 +512,7 @@ impl App {
             self.state.remove_plugin_pane_records(plugin_pane_ids);
             self.state.remove_unattached_terminal_ids(terminal_ids);
             self.shutdown_detached_terminal_runtimes();
+            self.state.finish_pane_focus_transition_from(previous_focus);
         }
     }
 }
