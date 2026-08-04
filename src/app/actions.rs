@@ -1167,6 +1167,22 @@ impl AppState {
         self.mark_focused_pane_seen()
     }
 
+    /// Acknowledge only if focus actually moved.
+    ///
+    /// Removing a pane, tab, or workspace can promote a different pane to
+    /// focused without any explicit navigation. Those paths capture the focus
+    /// target first and call this afterwards, so the newly focused pane is
+    /// acknowledged while unrelated removals leave read state alone.
+    pub(crate) fn finish_pane_focus_transition_from(
+        &mut self,
+        previous: Option<PaneFocusTarget>,
+    ) -> bool {
+        if self.current_pane_focus_target() == previous {
+            return false;
+        }
+        self.finish_pane_focus_transition()
+    }
+
     pub(crate) fn switch_workspace_tab(&mut self, ws_idx: usize, tab_idx: usize) -> bool {
         if !self.select_workspace_tab(ws_idx, tab_idx) {
             return false;
@@ -2020,6 +2036,7 @@ impl AppState {
         self.selection = None;
         self.selection_autoscroll = None;
         self.mark_session_dirty();
+        let previous_focus = self.current_pane_focus_target();
         let terminal_ids = active
             .and_then(|i| {
                 self.workspaces
@@ -2045,6 +2062,7 @@ impl AppState {
         } else {
             self.remove_unattached_terminal_ids(terminal_ids);
         }
+        self.finish_pane_focus_transition_from(previous_focus);
         false
     }
 
@@ -2067,6 +2085,7 @@ impl AppState {
         self.selection = None;
         self.selection_autoscroll = None;
         self.mark_session_dirty();
+        let previous_focus = self.current_pane_focus_target();
         let should_close_workspace = self
             .active
             .and_then(|i| self.workspaces.get(i))
@@ -2076,6 +2095,7 @@ impl AppState {
                 self.selected = active;
             }
             self.close_selected_workspace();
+            self.finish_pane_focus_transition_from(previous_focus);
             return false;
         }
         if let Some(ws_idx) = self.active {
@@ -2102,6 +2122,7 @@ impl AppState {
             self.tab_scroll_follow_active = true;
             self.refresh_tab_bar_view();
         }
+        self.finish_pane_focus_transition_from(previous_focus);
         false
     }
 }
@@ -3264,6 +3285,7 @@ impl AppState {
 
         let pane_terminal_id = self.terminal_id_for_pane(ws_idx, pane_id);
         let workspace_terminal_ids = self.terminal_ids_for_workspace(ws_idx);
+        let previous_focus = self.current_pane_focus_target();
         self.pane_id_aliases.retain(|_, alias| *alias != pane_id);
         self.public_pane_id_aliases
             .retain(|_, alias| *alias != pane_id);
@@ -3295,6 +3317,7 @@ impl AppState {
         } else {
             self.remove_unattached_terminal_ids(pane_terminal_id);
         }
+        self.finish_pane_focus_transition_from(previous_focus);
     }
 }
 
@@ -4462,6 +4485,81 @@ mod tests {
         assert!(!state.focus_pane_in_workspace(0, focused));
 
         assert!(state.workspaces[0].panes[&focused].seen);
+    }
+
+    #[test]
+    fn closing_the_focused_pane_acknowledges_the_promoted_sibling() {
+        let mut state = app_with_workspaces(&["a"]);
+        state.active = Some(0);
+        state.outer_terminal_focus = Some(true);
+        let sibling = state.workspaces[0].tabs[0].root_pane;
+        let focused = state.workspaces[0].test_split(Direction::Horizontal);
+        state.workspaces[0].panes.get_mut(&sibling).unwrap().seen = false;
+        state.workspaces[0].panes.get_mut(&focused).unwrap().seen = true;
+
+        assert!(!state.close_pane());
+
+        assert_eq!(state.workspaces[0].focused_pane_id(), Some(sibling));
+        assert!(state.workspaces[0].panes[&sibling].seen);
+    }
+
+    #[test]
+    fn closing_the_focused_pane_while_terminal_is_unfocused_leaves_sibling_unread() {
+        let mut state = app_with_workspaces(&["a"]);
+        state.active = Some(0);
+        state.outer_terminal_focus = Some(false);
+        let sibling = state.workspaces[0].tabs[0].root_pane;
+        let focused = state.workspaces[0].test_split(Direction::Horizontal);
+        state.workspaces[0].panes.get_mut(&sibling).unwrap().seen = false;
+        state.workspaces[0].panes.get_mut(&focused).unwrap().seen = true;
+
+        assert!(!state.close_pane());
+
+        assert_eq!(state.workspaces[0].focused_pane_id(), Some(sibling));
+        assert!(!state.workspaces[0].panes[&sibling].seen);
+    }
+
+    #[test]
+    fn pane_death_acknowledges_the_promoted_sibling_only() {
+        let mut state = app_with_workspaces(&["a"]);
+        state.active = Some(0);
+        state.outer_terminal_focus = Some(true);
+        let sibling = state.workspaces[0].tabs[0].root_pane;
+        let dying = state.workspaces[0].test_split(Direction::Horizontal);
+        let background_tab = state.workspaces[0].test_add_tab(Some("background"));
+        let background_pane = state.workspaces[0].tabs[background_tab].root_pane;
+        state.ensure_test_terminals();
+        state.workspaces[0].panes.get_mut(&sibling).unwrap().seen = false;
+        state.workspaces[0].tabs[background_tab]
+            .panes
+            .get_mut(&background_pane)
+            .unwrap()
+            .seen = false;
+
+        state.handle_app_event(AppEvent::PaneDied { pane_id: dying });
+
+        assert_eq!(state.workspaces[0].focused_pane_id(), Some(sibling));
+        assert!(state.workspaces[0].panes[&sibling].seen);
+        assert!(!state.workspaces[0].tabs[background_tab].panes[&background_pane].seen);
+    }
+
+    #[test]
+    fn closing_a_background_pane_does_not_acknowledge_the_focused_pane() {
+        let mut state = app_with_workspaces(&["a"]);
+        state.active = Some(0);
+        state.outer_terminal_focus = Some(true);
+        let focused = state.workspaces[0].tabs[0].root_pane;
+        let background_tab = state.workspaces[0].test_add_tab(Some("background"));
+        let background_pane = state.workspaces[0].tabs[background_tab].root_pane;
+        state.ensure_test_terminals();
+        state.workspaces[0].panes.get_mut(&focused).unwrap().seen = false;
+
+        state.handle_app_event(AppEvent::PaneDied {
+            pane_id: background_pane,
+        });
+
+        assert_eq!(state.workspaces[0].focused_pane_id(), Some(focused));
+        assert!(!state.workspaces[0].panes[&focused].seen);
     }
 
     #[test]

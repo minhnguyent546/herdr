@@ -248,6 +248,10 @@ impl App {
                 "cannot close the last tab in a workspace",
             );
         }
+        let previous_focus = self.state.current_pane_focus_target();
+        let Some(ws) = self.state.workspaces.get_mut(ws_idx) else {
+            return tab_not_found(id, &target.tab_id);
+        };
         if !ws.close_tab(tab_idx) {
             return encode_error(
                 id,
@@ -258,6 +262,7 @@ impl App {
         self.state.remove_plugin_pane_records(pane_ids);
         self.state.remove_unattached_terminal_ids(terminal_ids);
         self.shutdown_detached_terminal_runtimes();
+        self.state.finish_pane_focus_transition_from(previous_focus);
         self.schedule_session_save();
         self.emit_event(EventEnvelope {
             event: EventKind::TabClosed,
@@ -304,6 +309,35 @@ mod tests {
         config::{Config, ShellModeConfig},
         workspace::Workspace,
     };
+
+    #[test]
+    fn api_tab_close_acknowledges_the_promoted_tabs_focused_pane() {
+        let event_hub = crate::api::EventHub::default();
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(&Config::default(), true, None, api_rx, event_hub);
+        let mut workspace = Workspace::test_new("tabs");
+        workspace.test_add_tab(Some("two"));
+        app.state.workspaces = vec![workspace];
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.outer_terminal_focus = Some(true);
+        app.state.ensure_test_terminals();
+
+        // Close the active second tab; the first tab's pane gets promoted.
+        let promoted = app.state.workspaces[0].tabs[0].root_pane;
+        app.state.workspaces[0].switch_tab(1);
+        app.state.workspaces[0].tabs[0]
+            .panes
+            .get_mut(&promoted)
+            .unwrap()
+            .seen = false;
+        let closing_id = app.public_tab_id(0, 1).unwrap();
+
+        app.handle_tab_close("req".into(), TabTarget { tab_id: closing_id });
+
+        assert_eq!(app.state.workspaces[0].focused_pane_id(), Some(promoted));
+        assert!(app.state.workspaces[0].tabs[0].panes[&promoted].seen);
+    }
 
     #[test]
     fn api_tab_move_reorders_tabs_in_target_workspace() {
