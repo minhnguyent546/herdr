@@ -477,6 +477,10 @@ impl App {
         if was_overlay_active && self.state.active == Some(overlay.ws_idx) {
             self.state.mode = Mode::Terminal;
         }
+
+        // Restoring focus to the launching pane is a real focus transition, so
+        // acknowledge whatever ended up focused.
+        self.state.finish_pane_focus_transition();
     }
 
     fn runtime_exit_action(&self, pane_id: crate::layout::PaneId) -> RuntimeExitAction {
