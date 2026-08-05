@@ -7,13 +7,15 @@ use ratatui::{
 };
 
 use super::scrollbar::{render_pane_scrollbar, should_show_scrollbar};
+use super::status::state_dot;
 #[cfg(test)]
 use super::text::display_width;
 use super::text::truncate_end;
 use super::widgets::panel_contrast_fg;
 use crate::app::state::Palette;
 use crate::app::{AppState, Mode};
-use crate::layout::PaneInfo;
+use crate::detect::AgentState;
+use crate::layout::{PaneId, PaneInfo};
 use crate::popup_size::resolve_popup_geometry;
 use crate::terminal::{TerminalRuntime, TerminalRuntimeRegistry};
 
@@ -29,6 +31,31 @@ fn pane_border_title(label: &str, pane_width: u16, _focused: bool) -> Option<Str
     }
     let max_label_width = pane_width.saturating_sub(4) as usize;
     Some(format!(" {} ", truncate_end(label, max_label_width)))
+}
+
+/// Columns the unread marker glyph takes from the border title budget.
+///
+/// Only the glyph itself: [`pane_border_title`] already pads the label with a
+/// leading space, which doubles as the gap after the marker.
+const UNREAD_MARKER_WIDTH: u16 = 1;
+
+/// Border marker for a pane whose agent finished while the user was looking
+/// elsewhere, or `None` when the pane needs no attention.
+///
+/// The glyph and color come from [`state_dot`] under the same `(Idle, false)`
+/// pairing the sidebar renders as "done", so a border marker and its sidebar
+/// row can never disagree.
+fn pane_unread_marker(
+    app: &AppState,
+    ws: &crate::workspace::Workspace,
+    pane_id: PaneId,
+) -> Option<(&'static str, Style)> {
+    let pane = ws.pane_state(pane_id)?;
+    let terminal = app.terminals.get(&pane.attached_terminal_id)?;
+    if pane.seen || terminal.state != AgentState::Idle {
+        return None;
+    }
+    Some(state_dot(AgentState::Idle, false, &app.palette))
 }
 
 fn stable_terminal_inner_rect(pane_inner: Rect, pane_scrollbars: bool) -> Rect {
@@ -623,14 +650,23 @@ fn render_pane_border_titles(
         if !info.borders.contains(Borders::TOP) || info.rect.width <= 4 {
             continue;
         }
-        let Some(title) = ws
+        // An unread pane is marked whether or not it has a label, so the title
+        // is optional here. The marker claims its columns from the label budget
+        // instead of overflowing past the border corner.
+        let marker = pane_unread_marker(app, ws, info.id);
+        let title_width = if marker.is_some() {
+            info.rect.width.saturating_sub(UNREAD_MARKER_WIDTH)
+        } else {
+            info.rect.width
+        };
+        let title = ws
             .pane_state(info.id)
             .and_then(|pane| app.terminals.get(&pane.attached_terminal_id))
             .and_then(|terminal| terminal.border_label(app.show_agent_labels_on_pane_borders))
-            .and_then(|label| pane_border_title(&label, info.rect.width, info.is_focused))
-        else {
+            .and_then(|label| pane_border_title(&label, title_width, info.is_focused));
+        if marker.is_none() && title.is_none() {
             continue;
-        };
+        }
         let y = info.rect.y;
         if y < area.y || y >= area.y.saturating_add(area.height) {
             continue;
@@ -654,12 +690,24 @@ fn render_pane_border_titles(
         if info.is_focused {
             style = style.add_modifier(Modifier::BOLD);
         }
-        buf.set_stringn(
+        let mut spans = Vec::new();
+        if let Some((glyph, marker_style)) = marker {
+            // Marker color tracks agent state, not focus, so it reads as a
+            // signal rather than border chrome.
+            spans.push(Span::styled(glyph, marker_style));
+            if title.is_none() {
+                // Without a label there is no padding space to lean on.
+                spans.push(Span::styled(" ", style));
+            }
+        }
+        if let Some(title) = title {
+            spans.push(Span::styled(title, style));
+        }
+        buf.set_line(
             start_x,
             y,
-            title,
-            end_x.saturating_sub(start_x) as usize,
-            style,
+            &Line::from(spans),
+            end_x.saturating_sub(start_x),
         );
     }
 }
@@ -964,6 +1012,7 @@ pub(super) fn render_empty(app: &AppState, frame: &mut Frame, area: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::detect::Agent;
     use crate::layout::PaneId;
     use crate::selection::Selection;
     use crate::terminal::TerminalRuntime;
@@ -1041,6 +1090,134 @@ mod tests {
         assert_eq!(buffer[(4, 0)].symbol(), "模");
         assert_eq!(buffer[(5, 0)].symbol(), " ");
         assert_eq!(buffer[(6, 0)].symbol(), "块");
+    }
+
+    /// Build a single-pane workspace with a bordered pane of `width`, returning
+    /// the app, workspace, and the pane's terminal id.
+    fn unread_marker_fixture(width: u16) -> (AppState, Workspace, PaneId) {
+        let mut app = AppState::test_new();
+        app.mode = Mode::Terminal;
+        app.view.terminal_area = Rect::new(0, 0, width, 3);
+        let ws = Workspace::test_new("test");
+        let pane_id = ws.tabs[0].root_pane;
+        app.view.pane_infos = vec![PaneInfo {
+            id: pane_id,
+            rect: Rect::new(0, 0, width, 3),
+            inner_rect: Rect::default(),
+            scrollbar_rect: None,
+            borders: Borders::ALL,
+            is_focused: false,
+        }];
+
+        let terminal_id = ws.tabs[0].panes[&pane_id].attached_terminal_id.clone();
+        let mut terminal_state = TerminalState::new(terminal_id.clone(), "/tmp".into());
+        terminal_state.set_detected_state(Some(Agent::Claude), AgentState::Idle);
+        app.terminals.insert(terminal_id, terminal_state);
+
+        (app, ws, pane_id)
+    }
+
+    fn mark_unread(ws: &mut Workspace, pane_id: PaneId) {
+        ws.tabs[0].panes.get_mut(&pane_id).unwrap().seen = false;
+    }
+
+    fn border_row(app: &AppState, ws: &Workspace, width: u16) -> String {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 3)).unwrap();
+        terminal
+            .draw(|frame| render_view_pane_borders(app, ws, frame))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..width)
+            .map(|x| buffer[(x, 0)].symbol())
+            .collect::<String>()
+    }
+
+    #[test]
+    fn pane_border_marks_unread_pane() {
+        let (mut app, mut ws, pane_id) = unread_marker_fixture(20);
+        app.terminals
+            .values_mut()
+            .for_each(|terminal| terminal.set_manual_label("claude".into()));
+        mark_unread(&mut ws, pane_id);
+
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(20, 3)).unwrap();
+        terminal
+            .draw(|frame| render_view_pane_borders(&app, &ws, frame))
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(1, 0)].symbol(), "●");
+        assert_eq!(
+            buffer[(1, 0)].fg,
+            state_dot(AgentState::Idle, false, &app.palette)
+                .1
+                .fg
+                .unwrap(),
+            "marker should reuse the sidebar's done color"
+        );
+        let row: String = (0..20).map(|x| buffer[(x, 0)].symbol()).collect();
+        assert!(
+            row.contains("● claude "),
+            "marker should precede the label: {row}"
+        );
+    }
+
+    #[test]
+    fn pane_border_omits_marker_for_seen_pane() {
+        let (mut app, ws, _) = unread_marker_fixture(20);
+        app.terminals
+            .values_mut()
+            .for_each(|terminal| terminal.set_manual_label("claude".into()));
+
+        let row = border_row(&app, &ws, 20);
+
+        assert!(!row.contains('●'), "seen pane should not be marked: {row}");
+        assert!(
+            row.starts_with("┌ claude ─"),
+            "seen pane layout should be unchanged: {row}"
+        );
+    }
+
+    #[test]
+    fn pane_border_marks_unread_pane_without_label() {
+        let (app, mut ws, pane_id) = unread_marker_fixture(20);
+        mark_unread(&mut ws, pane_id);
+        assert!(
+            !app.show_agent_labels_on_pane_borders,
+            "fixture should exercise the default: no border label at all"
+        );
+
+        let row = border_row(&app, &ws, 20);
+
+        assert!(
+            row.starts_with("┌● "),
+            "an unlabeled unread pane should still be marked: {row}"
+        );
+    }
+
+    #[test]
+    fn pane_border_marker_reserves_label_width() {
+        let width = 12;
+        let (mut app, mut ws, pane_id) = unread_marker_fixture(width);
+        app.terminals
+            .values_mut()
+            .for_each(|terminal| terminal.set_manual_label("a-long-pane-label".into()));
+        mark_unread(&mut ws, pane_id);
+
+        let row = border_row(&app, &ws, width);
+
+        assert!(row.contains('●'), "unread pane should be marked: {row}");
+        assert_eq!(
+            display_width(&row),
+            width as usize,
+            "marker plus label must stay inside the pane: {row}"
+        );
+        assert!(
+            row.ends_with('┐'),
+            "the top-right corner must survive: {row}"
+        );
     }
 
     #[test]

@@ -3,6 +3,7 @@
 ## Unreleased
 
 ### Added
+- Split pane borders now show a dot for a pane whose agent finished while you were looking elsewhere, so an unread pane is identifiable without reading the sidebar. The dot uses the same glyph and color as the sidebar's done indicator and clears when you focus the pane.
 - Right-clicking an agent row in the sidebar now opens the pane context menu, including a `Mark as unread` action that restores the pane's done/attention indicator. The action is hidden for the focused pane and for panes that are already unread.
 
 ### Fixed
