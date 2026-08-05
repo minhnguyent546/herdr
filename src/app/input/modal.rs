@@ -959,6 +959,15 @@ pub(super) fn apply_context_menu_action(
                 };
             }
         }
+        (
+            ContextMenuKind::Pane {
+                ws_idx, pane_id, ..
+            },
+            Some(crate::app::state::MARK_UNREAD_ITEM),
+        ) => {
+            state.mark_pane_unread(ws_idx, pane_id);
+            leave_modal(state);
+        }
         _ => leave_modal(state),
     }
 }
@@ -1357,6 +1366,15 @@ impl App {
                         Mode::Navigate
                     };
                 }
+            }
+            (
+                ContextMenuKind::Pane {
+                    ws_idx, pane_id, ..
+                },
+                Some(crate::app::state::MARK_UNREAD_ITEM),
+            ) => {
+                self.state.mark_pane_unread(ws_idx, pane_id);
+                leave_modal(&mut self.state);
             }
             _ => leave_modal(&mut self.state),
         }
@@ -2180,6 +2198,43 @@ mod tests {
     }
 
     #[test]
+    fn context_menu_mark_as_unread_clears_the_target_panes_read_state() {
+        let mut state = state_with_workspaces(&["main"]);
+        state.active = Some(0);
+        state.selected = 0;
+        state.outer_terminal_focus = Some(true);
+        let background_tab = state.workspaces[0].test_add_tab(Some("background"));
+        let background_pane = state.workspaces[0].tabs[background_tab].root_pane;
+        state.ensure_test_terminals();
+        state.switch_tab(0);
+        assert!(state.workspaces[0].tabs[background_tab].panes[&background_pane].seen);
+
+        let menu = ContextMenuState {
+            kind: ContextMenuKind::Pane {
+                ws_idx: 0,
+                tab_idx: background_tab,
+                pane_id: background_pane,
+                source_pane_id: None,
+                has_manual_label: false,
+                can_mark_unread: true,
+            },
+            x: 0,
+            y: 0,
+            list: MenuListState::new(0),
+        };
+        let idx = menu
+            .items()
+            .iter()
+            .position(|item| *item == crate::app::state::MARK_UNREAD_ITEM)
+            .expect("mark as unread item");
+        let mut terminal_runtimes = crate::terminal::TerminalRuntimeRegistry::new();
+
+        apply_context_menu_action(&mut state, &mut terminal_runtimes, menu, idx);
+
+        assert!(!state.workspaces[0].tabs[background_tab].panes[&background_pane].seen);
+    }
+
+    #[test]
     fn context_menu_close_pane_last_parent_group_pane_keeps_confirmation_mode() {
         let mut state = state_with_workspaces(&["main", "issue"]);
         state.active = Some(0);
@@ -2206,6 +2261,7 @@ mod tests {
                 pane_id,
                 source_pane_id: None,
                 has_manual_label: false,
+                can_mark_unread: false,
             },
             x: 0,
             y: 0,
@@ -2271,6 +2327,7 @@ mod tests {
                 pane_id,
                 source_pane_id: None,
                 has_manual_label: false,
+                can_mark_unread: false,
             },
             x: 0,
             y: 0,

@@ -1025,6 +1025,24 @@ impl AppState {
                 {
                     return None;
                 }
+                // Agent rows identify a specific pane, so they get the pane menu
+                // instead of the workspace menu.
+                if let Some((ws_idx, tab_idx, pane_id)) = self.agent_detail_target_at(mouse.row) {
+                    let source_pane_id = self
+                        .active
+                        .filter(|active| *active == ws_idx)
+                        .and_then(|ws_idx| self.workspaces.get(ws_idx))
+                        .and_then(|ws| ws.focused_pane_id())
+                        .filter(|focused| *focused != pane_id);
+                    self.context_menu = Some(ContextMenuState {
+                        kind: self.pane_context_menu_kind(ws_idx, tab_idx, pane_id, source_pane_id),
+                        x: mouse.column,
+                        y: mouse.row,
+                        list: MenuListState::new(0),
+                    });
+                    self.mode = Mode::ContextMenu;
+                    return None;
+                }
                 if let Some(idx) = self.workspace_at_row(mouse.row) {
                     self.selected = idx;
                     let kind = self
@@ -1099,21 +1117,8 @@ impl AppState {
                         .and_then(|ws| ws.focused_pane_id());
                     let source_pane_id =
                         previous_focused_pane_id.filter(|pane_id| *pane_id != info.id);
-                    let has_manual_label = self
-                        .workspaces
-                        .get(ws_idx)
-                        .and_then(|ws| ws.pane_state(info.id))
-                        .and_then(|pane| self.terminals.get(&pane.attached_terminal_id))
-                        .and_then(|terminal| terminal.manual_label.as_ref())
-                        .is_some();
                     self.context_menu = Some(ContextMenuState {
-                        kind: ContextMenuKind::Pane {
-                            ws_idx,
-                            tab_idx,
-                            pane_id: info.id,
-                            source_pane_id,
-                            has_manual_label,
-                        },
+                        kind: self.pane_context_menu_kind(ws_idx, tab_idx, info.id, source_pane_id),
                         x: mouse.column,
                         y: mouse.row,
                         list: MenuListState::new(0),
@@ -1221,6 +1226,36 @@ impl AppState {
         let right = (sidebar.x + sidebar.width).max(terminal.x + terminal.width);
         let bottom = (sidebar.y + sidebar.height).max(terminal.y + terminal.height);
         Rect::new(x, y, right.saturating_sub(x), bottom.saturating_sub(y))
+    }
+
+    /// Build the pane context menu kind, including whether the pane is eligible
+    /// for "Mark as unread". Shared by the pane-area and sidebar right-click
+    /// paths so both offer the same items.
+    pub(super) fn pane_context_menu_kind(
+        &self,
+        ws_idx: usize,
+        tab_idx: usize,
+        pane_id: crate::layout::PaneId,
+        source_pane_id: Option<crate::layout::PaneId>,
+    ) -> ContextMenuKind {
+        let pane = self
+            .workspaces
+            .get(ws_idx)
+            .and_then(|ws| ws.pane_state(pane_id));
+        let has_manual_label = pane
+            .and_then(|pane| self.terminals.get(&pane.attached_terminal_id))
+            .and_then(|terminal| terminal.manual_label.as_ref())
+            .is_some();
+        let can_mark_unread =
+            pane.is_some_and(|pane| pane.seen) && !self.pane_is_focused(ws_idx, pane_id);
+        ContextMenuKind::Pane {
+            ws_idx,
+            tab_idx,
+            pane_id,
+            source_pane_id,
+            has_manual_label,
+            can_mark_unread,
+        }
     }
 
     pub(crate) fn context_menu_rect(&self) -> Option<Rect> {
@@ -2966,6 +3001,7 @@ mod tests {
                 pane_id,
                 source_pane_id: None,
                 has_manual_label: false,
+                can_mark_unread: false,
             },
             x: 2,
             y: 2,

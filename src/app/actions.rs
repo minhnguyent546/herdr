@@ -1327,6 +1327,38 @@ impl AppState {
         }
     }
 
+    /// Clear a pane's read state so the sidebar shows it as unread again.
+    ///
+    /// Only meaningful for panes the user is not currently looking at: the next
+    /// focus transition calls [`Self::mark_focused_pane_seen`], which would
+    /// re-acknowledge a focused pane immediately.
+    pub(crate) fn mark_pane_unread(&mut self, ws_idx: usize, pane_id: PaneId) -> bool {
+        if self.pane_is_focused(ws_idx, pane_id) {
+            return false;
+        }
+        let changed = self
+            .workspaces
+            .get_mut(ws_idx)
+            .and_then(|workspace| {
+                workspace
+                    .tabs
+                    .iter_mut()
+                    .find_map(|tab| tab.panes.get_mut(&pane_id))
+            })
+            .is_some_and(|pane| {
+                if pane.seen {
+                    pane.seen = false;
+                    true
+                } else {
+                    false
+                }
+            });
+        if changed {
+            self.mark_session_dirty();
+        }
+        changed
+    }
+
     fn mark_focused_pane_seen(&mut self) -> bool {
         if self.outer_terminal_focus == Some(false) {
             return false;
@@ -4734,6 +4766,60 @@ mod tests {
 
         assert_eq!(state.active, Some(0));
         assert!(!state.workspaces[0].panes[&promoted].seen);
+    }
+
+    #[test]
+    fn marking_a_background_pane_unread_clears_only_that_panes_read_state() {
+        let mut state = app_with_workspaces(&["a"]);
+        state.active = Some(0);
+        state.outer_terminal_focus = Some(true);
+        let focused = state.workspaces[0].tabs[0].root_pane;
+        let background_tab = state.workspaces[0].test_add_tab(Some("background"));
+        let background_pane = state.workspaces[0].tabs[background_tab].root_pane;
+        state.ensure_test_terminals();
+        state.switch_tab(0);
+        assert!(state.workspaces[0].panes[&focused].seen);
+        assert!(state.workspaces[0].tabs[background_tab].panes[&background_pane].seen);
+
+        assert!(state.mark_pane_unread(0, background_pane));
+
+        assert!(!state.workspaces[0].tabs[background_tab].panes[&background_pane].seen);
+        assert!(state.workspaces[0].panes[&focused].seen);
+    }
+
+    #[test]
+    fn marking_an_already_unread_pane_unread_reports_no_change() {
+        let mut state = app_with_workspaces(&["a"]);
+        state.active = Some(0);
+        state.outer_terminal_focus = Some(true);
+        let background_tab = state.workspaces[0].test_add_tab(Some("background"));
+        let background_pane = state.workspaces[0].tabs[background_tab].root_pane;
+        state.ensure_test_terminals();
+        state.switch_tab(0);
+        state.workspaces[0].tabs[background_tab]
+            .panes
+            .get_mut(&background_pane)
+            .unwrap()
+            .seen = false;
+
+        assert!(!state.mark_pane_unread(0, background_pane));
+
+        assert!(!state.workspaces[0].tabs[background_tab].panes[&background_pane].seen);
+    }
+
+    #[test]
+    fn marking_the_focused_pane_unread_is_refused() {
+        let mut state = app_with_workspaces(&["a"]);
+        state.active = Some(0);
+        state.outer_terminal_focus = Some(true);
+        let focused = state.workspaces[0].tabs[0].root_pane;
+        state.ensure_test_terminals();
+        state.finish_pane_focus_transition();
+        assert!(state.workspaces[0].panes[&focused].seen);
+
+        assert!(!state.mark_pane_unread(0, focused));
+
+        assert!(state.workspaces[0].panes[&focused].seen);
     }
 
     #[test]

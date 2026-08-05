@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Added
+- Right-clicking an agent row in the sidebar now opens the pane context menu, including a `Mark as unread` action that restores the pane's done/attention indicator. The action is hidden for the focused pane and for panes that are already unread.
+
 ### Fixed
 - Focusing a tab or workspace now marks only the focused pane as read, so other agents that finished in the same tab keep their done state until you look at them.
 

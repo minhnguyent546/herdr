@@ -746,6 +746,81 @@ mod tests {
     }
 
     #[test]
+    fn right_clicking_an_agent_row_offers_mark_as_unread_for_a_background_pane() {
+        let mut app = app_for_mouse_test();
+        let mut ws = Workspace::test_new("test");
+        ws.tabs[0].set_custom_name("main".into());
+        let first_pane = ws.tabs[0].root_pane;
+        let first_tab = ws.test_add_tab(Some("logs"));
+        let second_pane = ws.tabs[first_tab].root_pane;
+        app.state.workspaces = vec![ws];
+        app.state.ensure_test_terminals();
+        for pane in [first_pane, second_pane] {
+            let terminal_id = app.state.workspaces[0]
+                .pane_state(pane)
+                .unwrap()
+                .attached_terminal_id
+                .clone();
+            app.state
+                .terminals
+                .get_mut(&terminal_id)
+                .unwrap()
+                .detected_agent = Some(Agent::Claude);
+        }
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.mode = Mode::Terminal;
+        // Tab 0 is active, so `second_pane` is a background pane.
+        assert!(!app.state.pane_is_focused(0, second_pane));
+
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Right), 2, 16));
+
+        assert_eq!(app.state.mode, Mode::ContextMenu);
+        let menu = app.state.context_menu.as_ref().expect("pane context menu");
+        assert!(matches!(
+            menu.kind,
+            crate::app::state::ContextMenuKind::Pane { pane_id, .. } if pane_id == second_pane
+        ));
+        assert!(menu.items().contains(&crate::app::state::MARK_UNREAD_ITEM));
+    }
+
+    #[test]
+    fn right_clicking_the_focused_agent_row_hides_mark_as_unread() {
+        let mut app = app_for_mouse_test();
+        let ws = Workspace::test_new("test");
+        let focused = ws.tabs[0].root_pane;
+        app.state.workspaces = vec![ws];
+        app.state.ensure_test_terminals();
+        let terminal_id = app.state.workspaces[0]
+            .pane_state(focused)
+            .unwrap()
+            .attached_terminal_id
+            .clone();
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .detected_agent = Some(Agent::Claude);
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.mode = Mode::Terminal;
+        let sidebar = app.state.view.sidebar_rect;
+        let row = (sidebar.y..sidebar.y + sidebar.height)
+            .find(|row| app.state.agent_detail_target_at(*row) == Some((0, 0, focused)))
+            .expect("focused agent row");
+
+        app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Right), 2, row));
+
+        assert_eq!(app.state.mode, Mode::ContextMenu);
+        let menu = app.state.context_menu.as_ref().expect("pane context menu");
+        assert!(matches!(
+            menu.kind,
+            crate::app::state::ContextMenuKind::Pane { pane_id, .. } if pane_id == focused
+        ));
+        assert!(!menu.items().contains(&crate::app::state::MARK_UNREAD_ITEM));
+    }
+
+    #[test]
     fn per_agent_row_heights_preserve_card_gaps_and_trailing_mouse_targets() {
         let mut app = app_for_mouse_test();
         let first = Workspace::test_new("one");

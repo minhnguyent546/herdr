@@ -1196,8 +1196,16 @@ pub enum ContextMenuKind {
         pane_id: PaneId,
         source_pane_id: Option<PaneId>,
         has_manual_label: bool,
+        /// Whether this pane can be marked unread. Focused panes are excluded
+        /// because the next focus transition would immediately re-acknowledge
+        /// them, and already-unread panes have nothing to mark.
+        can_mark_unread: bool,
     },
 }
+
+/// Context menu label for marking a pane unread. Menu dispatch matches on this
+/// literal, so both sides must use the constant.
+pub const MARK_UNREAD_ITEM: &str = "Mark as unread";
 
 /// Right-click context menu state.
 pub struct ContextMenuState {
@@ -1208,7 +1216,19 @@ pub struct ContextMenuState {
 }
 
 impl ContextMenuState {
-    pub fn items(&self) -> &'static [&'static str] {
+    pub fn items(&self) -> Vec<&'static str> {
+        let mut items = self.base_items().to_vec();
+        if let ContextMenuKind::Pane {
+            can_mark_unread: true,
+            ..
+        } = self.kind
+        {
+            items.push(MARK_UNREAD_ITEM);
+        }
+        items
+    }
+
+    fn base_items(&self) -> &'static [&'static str] {
         match self.kind {
             ContextMenuKind::Workspace { .. } => &["Rename", "Close"],
             ContextMenuKind::GitWorkspace {
