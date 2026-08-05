@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Fixed
+- Focusing a tab or workspace now marks only the focused pane as read, so other agents that finished in the same tab keep their done state until you look at them.
+
 ## [0.7.5] - 2026-07-21
 
 ### Breaking Changes
