@@ -28,6 +28,7 @@ pub(super) fn run_pane_command(args: &[String]) -> std::io::Result<i32> {
         "zoom" => pane_zoom(&args[1..]),
         "read" => pane_read(&args[1..]),
         "rename" => pane_rename(&args[1..]),
+        "mark-unread" => pane_mark_unread(&args[1..]),
         "input" => pane_input(&args[1..]),
         "split" => pane_split(&args[1..]),
         "swap" => pane_swap(&args[1..]),
@@ -425,6 +426,16 @@ fn parse_pane_zoom_args(args: &[String]) -> Result<PaneZoomParams, String> {
     }
 
     Ok(PaneZoomParams { pane_id, mode })
+}
+
+fn pane_mark_unread(args: &[String]) -> std::io::Result<i32> {
+    let [raw_pane_id] = args else {
+        eprintln!("usage: herdr pane mark-unread <pane_id>");
+        return Ok(2);
+    };
+    super::runtime::pane_mark_unread(crate::api::schema::PaneTarget {
+        pane_id: super::normalize_pane_id(raw_pane_id),
+    })
 }
 
 fn pane_rename(args: &[String]) -> std::io::Result<i32> {
@@ -1684,6 +1695,7 @@ fn print_pane_help() {
     );
     eprintln!("  herdr pane zoom [<pane_id>|--pane ID|--current] [--toggle|--on|--off]");
     eprintln!("  herdr pane rename <pane_id> <label>|--clear");
+    eprintln!("  herdr pane mark-unread <pane_id>");
     eprintln!("  herdr pane read <pane_id> [--source visible|recent|recent-unwrapped] [--lines N] [--format text|ansi] [--ansi]");
     eprintln!("  herdr pane input [<pane_id>|--pane ID|--current] --right-click herdr|pane");
     eprintln!(

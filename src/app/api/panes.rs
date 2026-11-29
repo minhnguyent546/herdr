@@ -1486,6 +1486,21 @@ impl App {
         encode_success(id, ResponseResult::Ok {})
     }
 
+    pub(super) fn handle_pane_mark_unread(&mut self, id: String, target: PaneTarget) -> String {
+        let Some((ws_idx, pane_id)) = self.parse_pane_id(&target.pane_id) else {
+            return pane_not_found(id, &target.pane_id);
+        };
+        if self.state.pane_is_attended(ws_idx, pane_id) {
+            return encode_error(
+                id,
+                "pane_attended",
+                "pane is being viewed, so it would be marked read again",
+            );
+        }
+        self.state.mark_pane_unread(ws_idx, pane_id);
+        encode_success(id, ResponseResult::Ok {})
+    }
+
     pub(super) fn handle_pane_rename(&mut self, id: String, params: PaneRenameParams) -> String {
         let Some((ws_idx, pane_id)) = self.parse_pane_id(&params.pane_id) else {
             return pane_not_found(id, &params.pane_id);
@@ -2379,6 +2394,114 @@ mod tests {
                 .unwrap()
                 .right_click_passthrough
         );
+    }
+
+    /// Two read panes in one tab: (app, focused, background).
+    fn app_with_read_panes() -> (App, PaneId, PaneId) {
+        let (mut app, _) = app_with_test_workspace();
+        app.state.active = Some(0);
+        let root = app.state.workspaces[0].tabs[0].root_pane;
+        let split = app.state.workspaces[0].test_split(ratatui::layout::Direction::Horizontal);
+        let focused = app.state.workspaces[0].focused_pane_id().unwrap();
+        let background = if focused == root { split } else { root };
+        for pane in [focused, background] {
+            app.state.workspaces[0].pane_state_mut(pane).unwrap().seen = true;
+        }
+        (app, focused, background)
+    }
+
+    fn mark_unread(app: &mut App, pane_id: PaneId) -> String {
+        let public_pane_id = app.public_pane_id(0, pane_id).unwrap();
+        app.handle_pane_mark_unread(
+            "req".into(),
+            PaneTarget {
+                pane_id: public_pane_id,
+            },
+        )
+    }
+
+    fn pane_seen(app: &App, pane_id: PaneId) -> bool {
+        app.state.workspaces[0].pane_state(pane_id).unwrap().seen
+    }
+
+    #[test]
+    fn pane_mark_unread_clears_only_the_target_panes_read_state() {
+        let (mut app, focused, background) = app_with_read_panes();
+
+        let response = mark_unread(&mut app, background);
+
+        let response: SuccessResponse = serde_json::from_str(&response).unwrap();
+        assert!(matches!(response.result, ResponseResult::Ok {}));
+        assert!(!pane_seen(&app, background));
+        assert!(pane_seen(&app, focused));
+        assert!(app.state.session_dirty);
+
+        let repeated: SuccessResponse =
+            serde_json::from_str(&mark_unread(&mut app, background)).unwrap();
+        assert!(matches!(repeated.result, ResponseResult::Ok {}));
+        assert!(!pane_seen(&app, background));
+    }
+
+    #[test]
+    fn pane_mark_unread_refuses_the_pane_being_viewed() {
+        let (mut app, focused, _) = app_with_read_panes();
+
+        let error: ErrorResponse = serde_json::from_str(&mark_unread(&mut app, focused)).unwrap();
+
+        assert_eq!(error.error.code, "pane_attended");
+        assert!(pane_seen(&app, focused));
+    }
+
+    #[test]
+    fn pane_mark_unread_follows_client_attendance_not_global_focus() {
+        let (mut app, focused, background) = app_with_read_panes();
+        let workspace_id = app.state.workspaces[0].id.clone();
+        // One shell client views the background pane; none views the
+        // globally focused one.
+        app.state
+            .set_attended_panes(Some(std::collections::HashSet::from([
+                crate::app::state::PaneFocusTarget {
+                    workspace_id,
+                    pane_id: background,
+                },
+            ])));
+
+        let refused: ErrorResponse =
+            serde_json::from_str(&mark_unread(&mut app, background)).unwrap();
+        assert_eq!(refused.error.code, "pane_attended");
+        assert!(pane_seen(&app, background));
+
+        let accepted: SuccessResponse =
+            serde_json::from_str(&mark_unread(&mut app, focused)).unwrap();
+        assert!(matches!(accepted.result, ResponseResult::Ok {}));
+        assert!(!pane_seen(&app, focused));
+    }
+
+    #[test]
+    fn pane_mark_unread_allows_the_focused_pane_of_an_unfocused_terminal() {
+        let (mut app, focused, _) = app_with_read_panes();
+        app.state.outer_terminal_focus = Some(false);
+
+        let response: SuccessResponse =
+            serde_json::from_str(&mark_unread(&mut app, focused)).unwrap();
+
+        assert!(matches!(response.result, ResponseResult::Ok {}));
+        assert!(!pane_seen(&app, focused));
+    }
+
+    #[test]
+    fn pane_mark_unread_reports_an_unknown_pane() {
+        let (mut app, _, _) = app_with_read_panes();
+
+        let response = app.handle_pane_mark_unread(
+            "req".into(),
+            PaneTarget {
+                pane_id: "w9:p9".into(),
+            },
+        );
+
+        let error: ErrorResponse = serde_json::from_str(&response).unwrap();
+        assert_eq!(error.error.code, "pane_not_found");
     }
 
     fn app_with_send_key_runtime(

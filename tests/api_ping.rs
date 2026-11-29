@@ -2556,6 +2556,38 @@ fn pane_info_and_subscriptions_expose_done_agent_status() {
     );
     assert_eq!(pane_after_focus["result"]["pane"]["agent_status"], "idle");
 
+    let mark_unread = |id: &str| {
+        send_request(
+            &socket_path,
+            &format!(
+                r#"{{"id":"{id}","method":"pane.mark_unread","params":{{"pane_id":"{}"}}}}"#,
+                background_pane_id
+            ),
+        )
+    };
+    let refused = mark_unread("req_status_8");
+    assert_eq!(refused["error"]["code"], "pane_attended");
+
+    let second_tab_id = tab_created["result"]["tab"]["tab_id"].as_str().unwrap();
+    let tab_focus = send_request(
+        &socket_path,
+        &format!(
+            r#"{{"id":"req_status_9","method":"tab.focus","params":{{"tab_id":"{second_tab_id}"}}}}"#
+        ),
+    );
+    assert_eq!(tab_focus["result"]["type"], "tab_info");
+    let marked = mark_unread("req_status_10");
+    assert_eq!(marked["result"]["type"], "ok");
+
+    let pane_after_mark = send_request(
+        &socket_path,
+        &format!(
+            r#"{{"id":"req_status_11","method":"pane.get","params":{{"pane_id":"{}"}}}}"#,
+            background_pane_id
+        ),
+    );
+    assert_eq!(pane_after_mark["result"]["pane"]["agent_status"], "done");
+
     fs::write(&stop_file, "stop").unwrap();
 
     cleanup_spawned_herdr(child, base);

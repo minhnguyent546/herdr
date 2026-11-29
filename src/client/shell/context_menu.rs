@@ -54,6 +54,7 @@ impl ClientContextMenuOverlay {
                 source_pane_id,
                 has_manual_label,
                 right_click_passthrough,
+                can_mark_unread,
                 ..
             } => {
                 let mut items = vec![item("Rename pane", Action::RenamePane)];
@@ -75,8 +76,11 @@ impl ClientContextMenuOverlay {
                         },
                         Action::ToggleRightClickPassthrough,
                     ),
-                    item("Close pane", Action::ClosePane),
                 ]);
+                if *can_mark_unread {
+                    items.push(item("Mark as unread", Action::MarkUnread));
+                }
+                items.push(item("Close pane", Action::ClosePane));
                 items
             }
         }
@@ -149,10 +153,23 @@ impl ClientShellState {
         let Some(pane) = snapshot.panes.iter().find(|pane| pane.pane_id == pane_id) else {
             return;
         };
+        // Swap works only within one tab; sidebar agent rows can target others.
         let source_pane_id = snapshot
             .focused_pane_id
             .clone()
-            .filter(|focused| focused != &pane_id);
+            .filter(|focused| focused != &pane_id)
+            .filter(|_| snapshot.focused_tab_id.as_ref() == Some(&pane.tab_id));
+        // Marking the pane being looked at unread is refused by the server.
+        let can_mark_unread = !pane.focused
+            && snapshot.agents.iter().any(|agent| {
+                agent.pane_id == pane_id
+                    && agent.agent_status == crate::api::schema::AgentStatus::Idle
+            })
+            && self.supports_endpoint_method(&crate::api::schema::Method::PaneMarkUnread(
+                crate::api::schema::PaneTarget {
+                    pane_id: pane_id.clone(),
+                },
+            ));
         self.overlay = Some(ClientShellOverlay::ContextMenu(ClientContextMenuOverlay {
             target: ClientContextMenuTarget::Pane {
                 pane_id,
@@ -160,6 +177,7 @@ impl ClientShellState {
                 source_pane_id,
                 has_manual_label: pane.label.is_some(),
                 right_click_passthrough: pane.right_click_passthrough,
+                can_mark_unread,
             },
             x,
             y,
@@ -447,6 +465,9 @@ impl ClientShellState {
                 }),
                 outcome,
             ),
+            ClientContextMenuAction::MarkUnread => {
+                self.push_endpoint_method(Method::PaneMarkUnread(PaneTarget { pane_id }), outcome)
+            }
             ClientContextMenuAction::ClosePane => self.request_pane_close(pane_id, outcome),
             _ => {}
         }

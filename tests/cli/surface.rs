@@ -373,6 +373,23 @@ fn removed_wait_and_agent_send_commands_are_rejected() {
 }
 
 #[test]
+fn pane_mark_unread_cli_takes_exactly_one_pane_locally() {
+    for args in [
+        &["pane", "mark-unread"][..],
+        &["pane", "mark-unread", "w1:p1", "w1:p2"][..],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_herdr"))
+            .args(args)
+            .env("HERDR_SOCKET_PATH", "/nonexistent/herdr.sock")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "herdr {}", args.join(" "));
+        assert!(String::from_utf8_lossy(&output.stderr)
+            .contains("usage: herdr pane mark-unread <pane_id>"));
+    }
+}
+
+#[test]
 fn agent_cli_rejects_invalid_wait_and_rename_grammar_locally() {
     for args in [
         &["agent", "wait", "reviewer", "--until", "finished"][..],

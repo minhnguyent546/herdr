@@ -524,6 +524,7 @@ pub(super) enum ClientContextMenuAction {
     SplitDown,
     Zoom,
     ToggleRightClickPassthrough,
+    MarkUnread,
     ClosePane,
 }
 
@@ -547,6 +548,9 @@ pub(super) enum ClientContextMenuTarget {
         source_pane_id: Option<String>,
         has_manual_label: bool,
         right_click_passthrough: bool,
+        /// An idle agent the user is not looking at, on a server that
+        /// supports `pane.mark_unread`.
+        can_mark_unread: bool,
     },
 }
 

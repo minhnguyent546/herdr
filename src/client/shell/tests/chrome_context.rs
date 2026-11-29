@@ -527,3 +527,171 @@ fn close_confirmation_error_becomes_client_owned_overlay_and_stable_workspace_cl
             if params.workspace_id == "ws_1" && !params.close_group
     ));
 }
+
+fn sidebar_agent(pane_id: &str, agent_status: AgentStatus, focused: bool) -> ClientShellAgent {
+    ClientShellAgent {
+        pane_id: pane_id.into(),
+        workspace_id: "ws_1".into(),
+        tab_id: "tab_1".into(),
+        name: Some(pane_id.into()),
+        display_agent: None,
+        agent: None,
+        title: None,
+        terminal_title: None,
+        terminal_title_stripped: None,
+        agent_status,
+        state_change_seq: 1,
+        state_labels: Vec::new(),
+        tokens: Vec::new(),
+        focused,
+    }
+}
+
+/// `pane_1` is focused; `pane_2` is a background agent shown as `status`.
+fn state_with_background_agent(status: AgentStatus) -> ClientShellState {
+    state_with_background_agent_in(status, "tab_1")
+}
+
+fn state_with_background_agent_in(status: AgentStatus, tab_id: &str) -> ClientShellState {
+    let with_background = |status, state_change_seq| {
+        let mut snapshot = snapshot();
+        if !snapshot.tabs.iter().any(|tab| tab.tab_id == tab_id) {
+            let mut tab = snapshot.tabs[0].clone();
+            tab.tab_id = tab_id.into();
+            tab.focused = false;
+            tab.number = 2;
+            tab.label = "2".into();
+            snapshot.tabs.push(tab);
+        }
+        snapshot.panes.push(ClientShellPane {
+            pane_id: "pane_2".into(),
+            workspace_id: "ws_1".into(),
+            tab_id: tab_id.into(),
+            label: None,
+            cwd: Some("/repo".into()),
+            foreground_cwd: Some("/repo".into()),
+            focused: false,
+            right_click_passthrough: false,
+        });
+        let mut background = sidebar_agent("pane_2", status, false);
+        background.state_change_seq = state_change_seq;
+        background.tab_id = tab_id.into();
+        snapshot.agents = vec![sidebar_agent("pane_1", AgentStatus::Idle, true), background];
+        Box::new(snapshot)
+    };
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    if status == AgentStatus::Done {
+        // Without the server's read state, the client shows Done only for a
+        // completion it watched happen.
+        state.set_snapshot(with_background(AgentStatus::Working, 1));
+    }
+    state.set_snapshot(with_background(status, 2));
+    state.set_pane_surface(surface());
+    state
+}
+
+fn right_click_agent_row(
+    state: &mut ClientShellState,
+    pane_id: &str,
+) -> Vec<ClientContextMenuItem> {
+    state.compose(106, 30).expect("shell frame");
+    let row = state
+        .hits
+        .agents
+        .iter()
+        .find(|(_, id)| id == pane_id)
+        .map(|(rect, _)| *rect)
+        .expect("sidebar agent row");
+    state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Right),
+        column: row.x + 1,
+        row: row.y,
+        modifiers: KeyModifiers::empty(),
+    })]);
+    match state.overlay.as_ref() {
+        Some(ClientShellOverlay::ContextMenu(ClientContextMenuOverlay {
+            target:
+                ClientContextMenuTarget::Pane {
+                    pane_id: target, ..
+                },
+            ..
+        })) if target == pane_id => match state.overlay.as_ref() {
+            Some(ClientShellOverlay::ContextMenu(menu)) => menu.items(),
+            _ => unreachable!(),
+        },
+        _ => panic!("agent row right-click should open that pane's menu"),
+    }
+}
+
+fn offers_mark_unread(items: &[ClientContextMenuItem]) -> bool {
+    items
+        .iter()
+        .any(|item| item.action == ClientContextMenuAction::MarkUnread)
+}
+
+#[test]
+fn agent_row_menu_marks_a_read_background_agent_unread() {
+    let mut state = state_with_background_agent(AgentStatus::Idle);
+
+    let items = right_click_agent_row(&mut state, "pane_2");
+    let index = items
+        .iter()
+        .position(|item| item.action == ClientContextMenuAction::MarkUnread)
+        .expect("mark unread item");
+    assert_eq!(items[index].label, "Mark as unread");
+    state.compose(106, 30).expect("pane context menu");
+    let item = state.hits.context_menu_rows[index].0;
+    let outcome = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: item.x + 1,
+        row: item.y,
+        modifiers: KeyModifiers::empty(),
+    })]);
+
+    let [ClientShellAction::Endpoint { request, .. }] = &outcome.actions[..] else {
+        panic!("mark unread should use the endpoint API");
+    };
+    assert!(matches!(
+        &request.method,
+        crate::api::schema::Method::PaneMarkUnread(target) if target.pane_id == "pane_2"
+    ));
+}
+
+#[test]
+fn agent_row_menu_hides_mark_unread_when_it_cannot_apply() {
+    let mut focused = state_with_background_agent(AgentStatus::Idle);
+    assert!(!offers_mark_unread(&right_click_agent_row(
+        &mut focused,
+        "pane_1"
+    )));
+
+    let mut already_unread = state_with_background_agent(AgentStatus::Done);
+    assert!(!offers_mark_unread(&right_click_agent_row(
+        &mut already_unread,
+        "pane_2"
+    )));
+
+    let mut stock_server = state_with_background_agent(AgentStatus::Idle);
+    stock_server.set_endpoint_methods(Some(vec!["pane.focus".into(), "pane.rename".into()]));
+    assert!(!offers_mark_unread(&right_click_agent_row(
+        &mut stock_server,
+        "pane_2"
+    )));
+}
+
+#[test]
+fn agent_row_menu_offers_swap_only_within_the_focused_tab() {
+    let offers_swap = |items: &[ClientContextMenuItem]| {
+        items
+            .iter()
+            .any(|item| item.action == ClientContextMenuAction::SwapWithFocusedPane)
+    };
+
+    let mut same_tab = state_with_background_agent_in(AgentStatus::Idle, "tab_1");
+    assert!(offers_swap(&right_click_agent_row(&mut same_tab, "pane_2")));
+
+    let mut other_tab = state_with_background_agent_in(AgentStatus::Idle, "tab_2");
+    let items = right_click_agent_row(&mut other_tab, "pane_2");
+    assert!(!offers_swap(&items));
+    assert!(offers_mark_unread(&items));
+}

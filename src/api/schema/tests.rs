@@ -274,6 +274,24 @@ fn request_round_trips_for_agent_explain() {
 }
 
 #[test]
+fn request_round_trips_for_pane_mark_unread() {
+    let request: Request = serde_json::from_str(
+        r#"{"id":"req_mark","method":"pane.mark_unread","params":{"pane_id":"w1:p2"}}"#,
+    )
+    .unwrap();
+
+    assert_eq!(
+        request.method,
+        Method::PaneMarkUnread(PaneTarget {
+            pane_id: "w1:p2".into(),
+        })
+    );
+    let json = serde_json::to_value(&request).unwrap();
+    assert_eq!(json["method"], "pane.mark_unread");
+    assert_eq!(json["params"]["pane_id"], "w1:p2");
+}
+
+#[test]
 fn integration_list_request_and_response_round_trip() {
     let request = Request {
         id: "req_integrations".into(),

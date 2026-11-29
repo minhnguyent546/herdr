@@ -102,6 +102,10 @@ pub(super) fn pane_rename(params: PaneRenameParams) -> std::io::Result<i32> {
     print_method_response("cli:pane:rename", Method::PaneRename(params))
 }
 
+pub(super) fn pane_mark_unread(target: PaneTarget) -> std::io::Result<i32> {
+    print_method_response("cli:pane:mark-unread", Method::PaneMarkUnread(target))
+}
+
 pub(super) fn pane_input_set(params: PaneInputSetParams) -> std::io::Result<i32> {
     print_method_response("cli:pane:input:set", Method::PaneInputSet(params))
 }

@@ -594,6 +594,24 @@ impl AppState {
         true
     }
 
+    /// Clear one pane's read state so an idle agent shows Done again. Callers
+    /// refuse attended panes first; attendance would mark them read again.
+    pub(crate) fn mark_pane_unread(&mut self, ws_idx: usize, pane_id: PaneId) -> bool {
+        let Some(pane) = self
+            .workspaces
+            .get_mut(ws_idx)
+            .and_then(|workspace| workspace.pane_state_mut(pane_id))
+        else {
+            return false;
+        };
+        if !pane.seen {
+            return false;
+        }
+        pane.seen = false;
+        self.mark_session_dirty();
+        true
+    }
+
     pub fn move_workspace(&mut self, source_idx: usize, insert_idx: usize) -> bool {
         if source_idx >= self.workspaces.len() || insert_idx > self.workspaces.len() {
             return false;

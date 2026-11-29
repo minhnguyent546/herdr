@@ -2039,6 +2039,69 @@ fn context_menu_lookup_ignores_inactive_endpoint_workspaces() {
 }
 
 #[test]
+fn agent_row_menu_ignores_inactive_endpoint_rows_with_the_same_pane_id() {
+    let agent = ClientShellAgent {
+        pane_id: "pane_1".into(),
+        workspace_id: "ws_1".into(),
+        tab_id: "tab_1".into(),
+        name: Some("worker".into()),
+        display_agent: None,
+        agent: None,
+        title: None,
+        terminal_title: None,
+        terminal_title_stripped: None,
+        agent_status: AgentStatus::Idle,
+        state_change_seq: 1,
+        state_labels: Vec::new(),
+        tokens: Vec::new(),
+        focused: true,
+    };
+    let (mut state, remote) = state_with_remote();
+    let mut local = snapshot();
+    local.agents = vec![agent.clone()];
+    state.set_snapshot(Box::new(local));
+    let mut remote_snapshot = snapshot();
+    remote_snapshot.boot_id = "remote-boot".into();
+    remote_snapshot.workspaces[0].label = "remote-workspace".into();
+    remote_snapshot.agents = vec![agent];
+    state.set_endpoint_snapshot(&remote, Box::new(remote_snapshot));
+    state.compose(100, 28).expect("combined endpoint frame");
+    let row = |endpoint: &ClientEndpointId| {
+        state
+            .hits
+            .endpoint_agents
+            .iter()
+            .find(|(_, endpoint_id, pane_id)| endpoint_id == endpoint && pane_id == "pane_1")
+            .map(|(rect, _, _)| *rect)
+            .expect("agent row")
+    };
+    let (remote_row, local_row) = (row(&remote), row(&ClientEndpointId::Local));
+    let right_click = |state: &mut ClientShellState, rect: Rect| {
+        state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: rect.x + 1,
+            row: rect.y,
+            modifiers: KeyModifiers::empty(),
+        })]);
+    };
+
+    right_click(&mut state, remote_row);
+    assert!(
+        !matches!(state.overlay, Some(ClientShellOverlay::ContextMenu(_))),
+        "an inactive endpoint's row must not open the active endpoint's pane menu"
+    );
+
+    right_click(&mut state, local_row);
+    assert!(matches!(
+        state.overlay,
+        Some(ClientShellOverlay::ContextMenu(ClientContextMenuOverlay {
+            target: ClientContextMenuTarget::Pane { ref pane_id, .. },
+            ..
+        })) if pane_id == "pane_1"
+    ));
+}
+
+#[test]
 fn future_surface_waits_for_its_exact_snapshot_revision() {
     let (mut state, _) = state_with_remote();
     let mut future = surface();
