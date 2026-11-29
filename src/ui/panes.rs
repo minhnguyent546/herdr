@@ -31,6 +31,19 @@ fn pane_border_title(label: &str, pane_width: u16, _focused: bool) -> Option<Str
     Some(format!(" {} ", truncate_end(label, max_label_width)))
 }
 
+/// Border mark for a pane whose agent is Done. It uses the client sidebar's
+/// Done glyph and color so a border and its sidebar row never disagree.
+pub(crate) fn unread_marker(
+    style: crate::config::StatusIndicatorStyle,
+    palette: &Palette,
+) -> (&'static str, Style) {
+    let glyph = match style {
+        crate::config::StatusIndicatorStyle::Dots => "●",
+        crate::config::StatusIndicatorStyle::Symbols => "✓",
+    };
+    (glyph, Style::default().fg(palette.teal))
+}
+
 // Full view computation reaches this helper for active and background panes.
 // Keep terminal queries narrow, allocation-free, and short under the core lock.
 fn terminal_inner_rect(rt: &TerminalRuntime, pane_inner: Rect, pane_scrollbars: bool) -> Rect {
@@ -741,14 +754,24 @@ fn render_pane_border_titles(
         if !info.borders.contains(Borders::TOP) || info.rect.width <= 4 {
             continue;
         }
-        let Some(title) = ws
-            .pane_state(info.id)
-            .and_then(|pane| app.terminals.get(&pane.attached_terminal_id))
-            .and_then(|terminal| terminal.border_label(app.show_agent_labels_on_pane_borders))
-            .and_then(|label| pane_border_title(&label, info.rect.width, info.is_focused))
-        else {
+        let Some((pane, terminal)) = ws.pane_state(info.id).and_then(|pane| {
+            app.terminals
+                .get(&pane.attached_terminal_id)
+                .map(|terminal| (pane, terminal))
+        }) else {
             continue;
         };
+        let unread = crate::app::pane_agent_status(terminal.state, pane.seen)
+            == crate::api::schema::AgentStatus::Done;
+        // The marker takes its column from the label budget, so the label
+        // never runs over the top-right corner.
+        let title_width = info.rect.width.saturating_sub(u16::from(unread));
+        let title = terminal
+            .border_label(app.show_agent_labels_on_pane_borders)
+            .and_then(|label| pane_border_title(&label, title_width, info.is_focused));
+        if !unread && title.is_none() {
+            continue;
+        }
         let y = info.rect.y;
         if y < area.y || y >= area.y.saturating_add(area.height) {
             continue;
@@ -772,13 +795,19 @@ fn render_pane_border_titles(
         if info.is_focused {
             style = style.add_modifier(Modifier::BOLD);
         }
-        buf.set_stringn(
-            start_x,
-            y,
-            title,
-            end_x.saturating_sub(start_x) as usize,
-            style,
-        );
+        let mut x = start_x;
+        if unread {
+            let (glyph, marker_style) = unread_marker(app.status_indicators, &app.palette);
+            buf.set_stringn(x, y, glyph, 1, marker_style);
+            x = x.saturating_add(1);
+            if title.is_none() && x < end_x {
+                // A label brings its own leading space; a bare marker needs one.
+                buf.set_stringn(x, y, " ", 1, style);
+            }
+        }
+        if let Some(title) = title.filter(|_| x < end_x) {
+            buf.set_stringn(x, y, title, end_x.saturating_sub(x) as usize, style);
+        }
     }
 }
 
@@ -1014,6 +1043,118 @@ mod tests {
 
         assert_eq!(title, " 1 模块… ");
         assert!(display_width(title.as_str()) <= 10);
+    }
+
+    /// One bordered pane of `width` whose agent is in `state`, optionally
+    /// labeled, with the pane read.
+    fn border_marker_fixture(
+        width: u16,
+        state: crate::detect::AgentState,
+        label: Option<&str>,
+    ) -> (AppState, Workspace, PaneId) {
+        let mut app = AppState::test_new();
+        app.view.terminal_area = Rect::new(0, 0, width, 3);
+        let ws = Workspace::test_new("test");
+        let pane_id = ws.tabs[0].root_pane;
+        app.view.pane_infos = vec![PaneInfo {
+            id: pane_id,
+            rect: Rect::new(0, 0, width, 3),
+            inner_rect: Rect::default(),
+            scrollbar_rect: None,
+            borders: Borders::ALL,
+            is_focused: false,
+        }];
+        let terminal_id = ws.tabs[0].panes[&pane_id].attached_terminal_id.clone();
+        let mut terminal_state = TerminalState::new(terminal_id.clone(), "/tmp".into());
+        terminal_state.set_detected_state(Some(crate::detect::Agent::Claude), state);
+        if let Some(label) = label {
+            terminal_state.set_manual_label(label.into());
+        }
+        app.terminals.insert(terminal_id, terminal_state);
+        (app, ws, pane_id)
+    }
+
+    fn set_seen(ws: &mut Workspace, pane_id: PaneId, seen: bool) {
+        ws.tabs[0].panes.get_mut(&pane_id).unwrap().seen = seen;
+    }
+
+    fn top_border(app: &AppState, ws: &Workspace) -> (String, Buffer) {
+        let width = app.view.terminal_area.width;
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 3)).unwrap();
+        terminal
+            .draw(|frame| render_view_pane_borders(app, ws, &[], frame))
+            .unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let row = (0..width).map(|x| buffer[(x, 0)].symbol()).collect();
+        (row, buffer)
+    }
+
+    #[test]
+    fn pane_border_marks_a_done_pane_before_its_label() {
+        let (app, mut ws, pane_id) =
+            border_marker_fixture(20, crate::detect::AgentState::Idle, Some("claude"));
+        set_seen(&mut ws, pane_id, false);
+
+        let (row, buffer) = top_border(&app, &ws);
+
+        assert!(row.starts_with("┌● claude ─"), "{row}");
+        assert_eq!(buffer[(1, 0)].fg, app.palette.teal);
+    }
+
+    #[test]
+    fn pane_border_leaves_read_and_unfinished_panes_unmarked() {
+        let (app, ws, _) =
+            border_marker_fixture(20, crate::detect::AgentState::Idle, Some("claude"));
+        let (row, _) = top_border(&app, &ws);
+        assert!(row.starts_with("┌ claude ─"), "read pane: {row}");
+
+        // A working agent is unseen too, but it is not Done.
+        let (app, mut ws, pane_id) =
+            border_marker_fixture(20, crate::detect::AgentState::Working, Some("claude"));
+        set_seen(&mut ws, pane_id, false);
+        let (row, _) = top_border(&app, &ws);
+        assert!(row.starts_with("┌ claude ─"), "working pane: {row}");
+    }
+
+    #[test]
+    fn pane_border_marks_a_done_pane_without_a_label() {
+        let (app, mut ws, pane_id) =
+            border_marker_fixture(20, crate::detect::AgentState::Idle, None);
+        set_seen(&mut ws, pane_id, false);
+        assert!(!app.show_agent_labels_on_pane_borders);
+
+        let (row, _) = top_border(&app, &ws);
+
+        assert!(row.starts_with("┌● ─"), "{row}");
+    }
+
+    #[test]
+    fn pane_border_marker_shortens_a_long_label_to_fit_before_the_corner() {
+        let (app, mut ws, pane_id) = border_marker_fixture(
+            12,
+            crate::detect::AgentState::Idle,
+            Some("a-long-pane-label"),
+        );
+        set_seen(&mut ws, pane_id, false);
+
+        let (row, _) = top_border(&app, &ws);
+
+        // The label is shortened with its ellipsis and closing space, not cut
+        // off by the corner.
+        assert_eq!(row, "┌● a-long… ┐");
+    }
+
+    #[test]
+    fn pane_border_marker_follows_the_status_indicator_style() {
+        let (mut app, mut ws, pane_id) =
+            border_marker_fixture(20, crate::detect::AgentState::Idle, None);
+        set_seen(&mut ws, pane_id, false);
+        app.status_indicators = crate::config::StatusIndicatorStyle::Symbols;
+
+        let (row, _) = top_border(&app, &ws);
+
+        assert!(row.starts_with("┌✓ ─"), "{row}");
     }
 
     #[test]

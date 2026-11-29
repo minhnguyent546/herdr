@@ -695,3 +695,19 @@ fn agent_row_menu_offers_swap_only_within_the_focused_tab() {
     assert!(!offers_swap(&items));
     assert!(offers_mark_unread(&items));
 }
+
+#[test]
+fn pane_border_unread_marker_matches_the_sidebar_done_indicator() {
+    let palette = crate::app::state::Palette::catppuccin();
+    for style in [
+        crate::config::StatusIndicatorStyle::Dots,
+        crate::config::StatusIndicatorStyle::Symbols,
+    ] {
+        let (glyph, marker_style) = crate::ui::unread_marker(style, &palette);
+        assert_eq!(glyph, super::super::status_icon(AgentStatus::Done, style));
+        assert_eq!(
+            marker_style.fg,
+            Some(super::super::status_color(AgentStatus::Done, &palette))
+        );
+    }
+}
