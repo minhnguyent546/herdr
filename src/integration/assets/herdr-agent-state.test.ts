@@ -11,6 +11,7 @@ const originalEnvironment = {
   HERDR_ENV: process.env.HERDR_ENV,
   HERDR_OMP_IDLE_DEBOUNCE_MS: process.env.HERDR_OMP_IDLE_DEBOUNCE_MS,
   HERDR_PANE_ID: process.env.HERDR_PANE_ID,
+  HERDR_PI_STATE_HEARTBEAT_MS: process.env.HERDR_PI_STATE_HEARTBEAT_MS,
   HERDR_SOCKET_PATH: process.env.HERDR_SOCKET_PATH,
   OMPCODE: process.env.OMPCODE,
 };
@@ -323,6 +324,68 @@ test("Pi reports idle only after the agent settles", async () => {
   handlers.get("agent_settled")?.({}, context);
   await waitFor(() => requestStates(requests).length === 3);
   expect(requestStates(requests)).toEqual(["idle", "working", "idle"]);
+});
+
+test("Pi resends its current state until the session shuts down", async () => {
+  const requests = await startRecordingServer("pi-heartbeat");
+  process.env.HERDR_PI_STATE_HEARTBEAT_MS = "20";
+  const { handlers, pi } = createExtensionHarness();
+  const { default: install } = await importFresh("./pi/herdr-agent-state.ts");
+  install(pi);
+
+  // Pi loads extensions without a session too; no timer may start then.
+  await Bun.sleep(60);
+  expect(requests).toEqual([]);
+
+  let idle = true;
+  const context = piContext(() => idle);
+  await handlers.get("session_start")?.({ reason: "startup" }, context);
+  await waitFor(() => requestStates(requests).length >= 3);
+  expect(new Set(requestStates(requests))).toEqual(new Set(["idle"]));
+
+  idle = false;
+  handlers.get("agent_start")?.({}, context);
+  await waitFor(() => requestStates(requests).filter((state) => state === "working").length >= 3);
+  expect(requestStates(requests).at(-1)).toBe("working");
+  const seqs = requests
+    .filter((request) => isRecord(request) && request.method === "pane.report_agent")
+    .map((request) => (request as { params: { seq: number } }).params.seq);
+  // The server applies a report only when its seq is newer.
+  expect(seqs).toEqual([...seqs].sort((a, b) => a - b));
+  expect(new Set(seqs).size).toBe(seqs.length);
+
+  // A second session_start on the same instance must not leak the first timer.
+  await handlers.get("session_start")?.({ reason: "new" }, context);
+  handlers.get("session_shutdown")?.({}, context);
+  await waitForQuietRequests(requests);
+  const countAfterShutdown = requests.length;
+  await Bun.sleep(80);
+  expect(requests).toHaveLength(countAfterShutdown);
+});
+
+test("Pi starts no heartbeat when the session shuts down during startup", async () => {
+  const requests = await startRecordingServer("pi-heartbeat-early-shutdown");
+  process.env.HERDR_PI_STATE_HEARTBEAT_MS = "20";
+  const { handlers, pi } = createExtensionHarness();
+  const { default: install } = await importFresh("./pi/herdr-agent-state.ts");
+  install(pi);
+
+  // With a session id, startup awaits its session report over the socket.
+  const context = {
+    ...piContext(() => true),
+    sessionManager: {
+      getSessionFile: () => undefined,
+      getSessionId: () => "pi-session",
+    },
+  };
+  const starting = handlers.get("session_start")?.({ reason: "startup" }, context);
+  handlers.get("session_shutdown")?.({}, context);
+  await starting;
+  await waitForQuietRequests(requests);
+  const countAfterStartup = requests.length;
+  await Bun.sleep(80);
+
+  expect(requests).toHaveLength(countAfterStartup);
 });
 
 test("Pi ignores RPC sessions even when UI APIs are available", async () => {
@@ -663,6 +726,22 @@ async function waitFor(predicate: () => boolean, timeoutMs = 1_000): Promise<voi
     await Bun.sleep(5);
   }
   expect(predicate()).toBe(true);
+}
+
+/** Wait until no request has arrived for `quietMs`, so in-flight sends land. */
+async function waitForQuietRequests(requests: unknown[], quietMs = 40): Promise<void> {
+  const deadline = Date.now() + 2_000;
+  let count = requests.length;
+  let quietSince = Date.now();
+  while (Date.now() < deadline) {
+    await Bun.sleep(5);
+    if (requests.length !== count) {
+      count = requests.length;
+      quietSince = Date.now();
+    } else if (Date.now() - quietSince >= quietMs) {
+      return;
+    }
+  }
 }
 
 function requestState(request: unknown): unknown {

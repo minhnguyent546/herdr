@@ -4172,6 +4172,41 @@ mod tests {
     }
 
     #[test]
+    fn repeated_hook_reports_of_the_same_state_keep_read_state() {
+        // The pi integration re-sends its current state as a heartbeat; a
+        // repeat must not complete the agent again or undo a read.
+        let mut state = app_with_workspaces(&["active", "background"]);
+        state.active = Some(0);
+        state.toast_config.delivery = crate::config::ToastDelivery::Herdr;
+        let pane_id = state.workspaces[1].tabs[0].root_pane;
+        let report = |state: &mut AppState, agent_state, seq| {
+            state.handle_app_event(AppEvent::HookStateReported {
+                pane_id,
+                source: "custom:worker".into(),
+                agent_label: "worker".into(),
+                state: agent_state,
+                message: None,
+                seq: Some(seq),
+                session_ref: None,
+            });
+        };
+        let seen = |state: &AppState| state.workspaces[1].panes[&pane_id].seen;
+
+        report(&mut state, AgentState::Working, 1);
+        report(&mut state, AgentState::Idle, 2);
+        assert!(!seen(&state), "an unattended completion is unread");
+        assert!(state.toast.is_some(), "the completion notifies");
+        report(&mut state, AgentState::Idle, 3);
+        assert!(!seen(&state), "a repeat keeps it unread");
+
+        assert!(state.acknowledge_pane(1, pane_id));
+        state.toast = None;
+        report(&mut state, AgentState::Idle, 4);
+        assert!(seen(&state), "a repeat does not undo the read");
+        assert!(state.toast.is_none(), "a repeat does not notify again");
+    }
+
+    #[test]
     fn hook_reported_unknown_agent_sets_toast_title_from_label() {
         let mut state = app_with_workspaces(&["active", "background"]);
         state.active = Some(0);

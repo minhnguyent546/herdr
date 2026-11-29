@@ -2,7 +2,7 @@
 // managed by herdr; reinstalling or updating the integration overwrites this file.
 // add custom hooks/plugins beside this file instead of editing it.
 // HERDR_INTEGRATION_ID=pi
-// HERDR_INTEGRATION_VERSION=9
+// HERDR_INTEGRATION_VERSION=10
 // @ts-nocheck
 
 import net from "node:net";
@@ -14,6 +14,15 @@ const socketEndpoint =
   process.platform === "win32" && socketPath ? `\\\\.\\pipe\\${socketPath}` : socketPath;
 const paneId = process.env.HERDR_PANE_ID;
 const source = "herdr:pi";
+// Reports are sent only on transitions and given up after two attempts, so a
+// lost report would leave the pane stale. Resending the current state repairs
+// that; a repeat of the state the server already has changes nothing there.
+const stateHeartbeatMs = parsePositiveMsEnv("HERDR_PI_STATE_HEARTBEAT_MS", 30_000);
+
+function parsePositiveMsEnv(name: string, fallback: number): number {
+  const parsed = Number.parseInt(process.env[name] ?? "", 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
 
 function enabled() {
   return HERDR_ENV === "1" && !!socketPath && !!paneId;
@@ -187,6 +196,17 @@ export default function (pi) {
   let lastState: AgentState | undefined;
   let lastMessage: string | undefined;
   let rootSession = false;
+  let stateHeartbeat: ReturnType<typeof setInterval> | undefined;
+  // Bumped by each session start and shutdown, so a start that resumes after
+  // its await knows whether a later event superseded it.
+  let sessionGeneration = 0;
+
+  function stopStateHeartbeat() {
+    if (stateHeartbeat !== undefined) {
+      clearInterval(stateHeartbeat);
+      stateHeartbeat = undefined;
+    }
+  }
 
   function desiredState() {
     if (blockedCount > 0) {
@@ -233,11 +253,25 @@ export default function (pi) {
       return;
     }
     rootSession = true;
+    const generation = ++sessionGeneration;
     updateSessionRef(ctx);
     await reportSession(event?.reason);
     // A reload can replace this extension mid-run without emitting another agent_start.
     agentActive = ctx?.isIdle?.() === false;
     publishState(true);
+    // Pi asks extensions to start timers per session and stop them on
+    // session_shutdown, which reload and session replacement also reach.
+    if (generation !== sessionGeneration) {
+      return;
+    }
+    stopStateHeartbeat();
+    stateHeartbeat = setInterval(() => publishState(true), stateHeartbeatMs);
+    stateHeartbeat.unref?.();
+  });
+
+  pi.on("session_shutdown", () => {
+    sessionGeneration += 1;
+    stopStateHeartbeat();
   });
 
   pi.on("agent_start", (_event, ctx) => {
