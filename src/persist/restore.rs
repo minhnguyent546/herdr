@@ -441,16 +441,18 @@ fn restore_workspace(
 }
 
 /// `agent_returns` is false when the pane comes back as a plain shell, which
-/// must not inherit the saved agent's snooze.
+/// must not inherit the saved agent's snooze or unread completion: unread only
+/// presents as done on an idle agent, so a hidden flag would report the next
+/// agent's first idle as done.
 fn restored_pane_state(
     terminal_id: TerminalId,
     saved: Option<&super::snapshot::PaneSnapshot>,
     agent_returns: bool,
 ) -> PaneState {
     let mut pane = PaneState::new(terminal_id);
-    pane.snoozed_at = saved
-        .filter(|_| agent_returns)
-        .and_then(|saved| saved.snoozed_at);
+    let saved = saved.filter(|_| agent_returns);
+    pane.snoozed_at = saved.and_then(|saved| saved.snoozed_at);
+    pane.seen = !saved.is_some_and(|saved| saved.unread);
     pane
 }
 
@@ -637,7 +639,11 @@ fn restore_tab(
                     std::time::Instant::now(),
                 );
             }
-            panes.insert(*id, restored_pane_state(terminal_id, saved_pane, true));
+            let mut pane = restored_pane_state(terminal_id, saved_pane, true);
+            if !pane.seen || pane.is_snoozed() {
+                pane.resuming_agent = initial_restore_agent;
+            }
+            panes.insert(*id, pane);
             terminals.push(terminal);
             continue;
         }
@@ -1579,6 +1585,7 @@ mod tests {
                             agent_resume: None,
                             launch_argv: None,
                             snoozed_at: None,
+                            unread: false,
                         },
                     )]),
                     zoomed: false,
@@ -1629,28 +1636,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn restore_keeps_a_snooze_only_when_the_agent_resumes() {
+    async fn restore_keeps_snooze_and_unread_only_when_the_agent_resumes() {
         let resumable = super::super::snapshot::PaneAgentSessionSnapshot {
             source: "herdr:pi".into(),
             agent: "pi".into(),
             kind: crate::agent_resume::AgentSessionRefKind::Path,
             value: test_session_path("pi-session.jsonl"),
         };
+        let pi = Some(crate::detect::Agent::Pi);
         assert_eq!(
-            restored_snooze(Some(resumable)).await,
-            Some(1_234),
-            "the resumed agent is still snoozed"
+            restored_attention(Some(resumable.clone()), Some(1_234), true).await,
+            (Some(1_234), false, pi),
+            "the resumed agent is still snoozed and unread while pi starts"
         );
         assert_eq!(
-            restored_snooze(None).await,
-            None,
-            "a pane restored as a plain shell is not snoozed"
+            restored_attention(Some(resumable.clone()), None, true).await,
+            (None, false, pi),
+            "an unread pane that is not snoozed stays done while pi starts"
+        );
+        assert_eq!(
+            restored_attention(Some(resumable.clone()), Some(1_234), false).await,
+            (Some(1_234), true, pi),
+            "a read pane stays snoozed while pi starts"
+        );
+        assert_eq!(
+            restored_attention(Some(resumable), None, false).await,
+            (None, true, None),
+            "a read, awake pane has nothing to keep"
+        );
+        assert_eq!(
+            restored_attention(None, Some(1_234), true).await,
+            (None, true, None),
+            "a pane restored as a plain shell is awake and read"
         );
     }
 
-    async fn restored_snooze(
+    /// Restores one pane and returns its `(snoozed_at, seen, resuming_agent)`.
+    async fn restored_attention(
         agent_session: Option<super::super::snapshot::PaneAgentSessionSnapshot>,
-    ) -> Option<u64> {
+        snoozed_at: Option<u64>,
+        unread: bool,
+    ) -> (Option<u64>, bool, Option<crate::detect::Agent>) {
         let cwd = std::env::current_dir().unwrap();
         let snapshot = SessionSnapshot {
             version: super::super::snapshot::SNAPSHOT_VERSION,
@@ -1676,7 +1702,8 @@ mod tests {
                             agent_session,
                             agent_resume: None,
                             launch_argv: None,
-                            snoozed_at: Some(1_234),
+                            snoozed_at,
+                            unread,
                         },
                     )]),
                     zoomed: false,
@@ -1707,12 +1734,12 @@ mod tests {
             Arc::new(RenderSignal::new()),
         );
 
-        workspaces[0].tabs[0]
+        let pane = workspaces[0].tabs[0]
             .panes
             .values()
             .next()
-            .expect("restored pane should exist")
-            .snoozed_at
+            .expect("restored pane should exist");
+        (pane.snoozed_at, pane.seen, pane.resuming_agent)
     }
 
     #[tokio::test]
@@ -1749,6 +1776,7 @@ mod tests {
                                 agent_resume: None,
                                 launch_argv: None,
                                 snoozed_at: None,
+                                unread: false,
                             },
                         ),
                         (
@@ -1762,6 +1790,7 @@ mod tests {
                                 agent_resume: None,
                                 launch_argv: None,
                                 snoozed_at: None,
+                                unread: false,
                             },
                         ),
                     ]),
@@ -1817,6 +1846,7 @@ mod tests {
                     agent_resume: None,
                     launch_argv: None,
                     snoozed_at: None,
+                    unread: false,
                 },
             )
         };
@@ -1834,6 +1864,7 @@ mod tests {
             agent_resume: None,
             launch_argv: None,
             snoozed_at: None,
+            unread: false,
         };
         let snapshot = SessionSnapshot {
             version: super::super::snapshot::SNAPSHOT_VERSION,
@@ -1987,6 +2018,7 @@ mod tests {
                             agent_resume: None,
                             launch_argv: None,
                             snoozed_at: None,
+                            unread: false,
                         },
                     )]),
                     zoomed: false,
@@ -2061,7 +2093,7 @@ mod tests {
 
     #[tokio::test]
     #[cfg(unix)]
-    async fn live_handoff_keeps_a_pane_snoozed() {
+    async fn live_handoff_keeps_snooze_and_unread() {
         let (snapshot, _) = snapshot_with_saved_pane_history();
         let (events, _events_rx) = mpsc::channel(32);
         let (mut workspaces, terminals, runtimes) = restore(
@@ -2078,10 +2110,11 @@ mod tests {
             Arc::new(RenderSignal::new()),
         );
         let pane_id = workspaces[0].tabs[0].panes.keys().next().copied().unwrap();
-        workspaces[0]
+        let pane = workspaces[0]
             .pane_state_mut(pane_id)
-            .expect("restored pane should exist")
-            .snoozed_at = Some(77);
+            .expect("restored pane should exist");
+        pane.snoozed_at = Some(77);
+        pane.seen = false;
         let runtimes = crate::terminal::TerminalRuntimeRegistry::from(runtimes);
         let snapshot = crate::persist::capture(&workspaces, &terminals, &runtimes, Some(0), 0);
         let runtime = runtimes.values().next().unwrap();
@@ -2115,7 +2148,11 @@ mod tests {
             .values()
             .next()
             .expect("handed-off pane should exist");
-        assert_eq!(pane.snoozed_at, Some(77), "the live pane keeps its snooze");
+        assert_eq!(
+            (pane.snoozed_at, pane.seen),
+            (Some(77), false),
+            "the live pane keeps its snooze and unread completion"
+        );
     }
 
     #[tokio::test]
@@ -2353,6 +2390,7 @@ mod tests {
                 agent_resume: None,
                 launch_argv: None,
                 snoozed_at: None,
+                unread: false,
             },
         );
         let mut history = SessionHistorySnapshot {

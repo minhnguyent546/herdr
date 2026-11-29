@@ -168,7 +168,8 @@ pane.
 `done` again. Herdr refuses it with `pane_attended` while the pane is being
 viewed, because viewing would mark it read again. A pane is viewed when a
 focused client shows it, or, with no client attached, when it is the focused
-pane. It does not emit `pane.agent_status_changed`.
+pane. It does not emit `pane.agent_status_changed`. Read state is saved with
+the session; a restore keeps a pane unread only when its agent resumes.
 
 `pane.snooze` parks one agent pane and marks it read. It fails with
 `pane_blocked` for an agent waiting for input and with `pane_not_agent` for a

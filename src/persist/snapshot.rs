@@ -114,6 +114,10 @@ pub struct PaneSnapshot {
     /// Unix time in seconds when the pane was snoozed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snoozed_at: Option<u64>,
+    /// The agent finished while the pane was unattended and nobody has looked
+    /// at it since, so it still presents as done.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unread: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -392,6 +396,7 @@ fn capture_tab(
                 agent_resume,
                 launch_argv,
                 snoozed_at: tab.panes.get(id).and_then(|pane| pane.snoozed_at),
+                unread: tab.panes.get(id).is_some_and(|pane| !pane.seen),
             },
         );
     }
@@ -712,6 +717,7 @@ mod tests {
                 agent_resume: None,
                 launch_argv: None,
                 snoozed_at: None,
+                unread: false,
             },
         );
         panes.insert(
@@ -725,6 +731,7 @@ mod tests {
                 agent_resume: None,
                 launch_argv: None,
                 snoozed_at: None,
+                unread: false,
             },
         );
 
@@ -964,6 +971,24 @@ mod tests {
             awake.get("snoozed_at").is_none(),
             "awake panes omit the field"
         );
+    }
+
+    #[test]
+    fn capture_contract_tracks_unread_panes_and_omits_read_ones() {
+        let mut state = state_with_workspaces(&["one"]);
+        let unread = state.workspaces[0].tabs[0].root_pane;
+        let read = state.workspaces[0].test_split(Direction::Horizontal);
+        state.workspaces[0].pane_state_mut(unread).unwrap().seen = false;
+
+        let snapshot = capture_from_state(&state);
+        let panes = &snapshot.workspaces[0].tabs[0].panes;
+        assert!(panes[&unread.raw()].unread);
+        assert!(!panes[&read.raw()].unread);
+        let read_json = serde_json::to_value(&panes[&read.raw()]).unwrap();
+        assert!(read_json.get("unread").is_none(), "{read_json}");
+
+        let older: PaneSnapshot = serde_json::from_str(r#"{"cwd":"/tmp"}"#).unwrap();
+        assert!(!older.unread, "older snapshots load as read");
     }
 
     #[test]
@@ -1436,6 +1461,7 @@ mod tests {
                 agent_resume: None,
                 launch_argv: None,
                 snoozed_at: None,
+                unread: false,
             },
         );
         panes.insert(
@@ -1451,6 +1477,7 @@ mod tests {
                 agent_resume: None,
                 launch_argv: None,
                 snoozed_at: None,
+                unread: false,
             },
         );
 

@@ -244,7 +244,8 @@ Right-clicking the pane frame still opens Herdr's menu. `pane split
 `pane mark-unread` shows an idle agent's pane as done again. It fails while the
 pane is being viewed: a focused client shows it, or, with no client attached,
 it is the focused pane. In the TUI, right-click an agent in the sidebar and
-choose **Mark as unread**.
+choose **Mark as unread**. A done pane stays done across a server restart when
+its agent resumes with it.
 
 `pane snooze` parks an agent pane you plan to come back to. A snoozed pane
 counts as read: it shows a mauve `◌` in the sidebar and on its border, sorts

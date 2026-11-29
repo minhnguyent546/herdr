@@ -1933,12 +1933,25 @@ impl AppState {
                 completion_reset,
             )
         };
-        if completion_reset {
+        let resumed_agent = mutation
+            .effective_state_change
+            .as_ref()
+            .and_then(|change| change.known_agent);
+        // A restored agent that is briefly unrecognized while it resumes, or
+        // that shows up again with its saved session, is still the session
+        // the user left.
+        let resume_gap = !mutation.session_ref_changed
+            && self.workspaces[ws_idx]
+                .pane_state(pane_id)?
+                .resuming_agent
+                .is_some_and(|agent| resumed_agent.is_none_or(|resumed| resumed == agent));
+        if completion_reset && !resume_gap {
             self.pending_agent_notifications.remove(&pane_id);
             let pane = self.workspaces[ws_idx].pane_state_mut(pane_id)?;
-            pane.seen = true;
+            pane.resuming_agent = None;
+            let was_seen = std::mem::replace(&mut pane.seen, true);
             // A snooze parks the agent session the user saw, not later ones.
-            if pane.snoozed_at.take().is_some() {
+            if pane.snoozed_at.take().is_some() || !was_seen {
                 self.mark_session_dirty();
             }
         }
@@ -2036,15 +2049,24 @@ impl AppState {
             .iter_mut()
             .find_map(|tab| tab.panes.get_mut(&pane_id))?;
 
-        if change.state != AgentState::Idle {
-            pane.seen = true;
-        } else if !suppress_completion && is_completion_transition(change) {
-            pane.seen = pane_is_attended;
+        let was_seen = pane.seen;
+        // A resumed agent can take a while to be recognized again; that gap
+        // is not the user moving on from the pane.
+        let resume_gap = pane.resuming_agent.is_some() && change.state == AgentState::Unknown;
+        if !resume_gap {
+            // A different agent taking over was already read by the
+            // completion reset; either way the normal rules apply again.
+            pane.resuming_agent = None;
+            if change.state != AgentState::Idle {
+                pane.seen = true;
+            } else if !suppress_completion && is_completion_transition(change) {
+                pane.seen = pane_is_attended;
+            }
         }
         // A snoozed pane must never hide a request for input.
         let woke = change.state == AgentState::Blocked && pane.snoozed_at.take().is_some();
         let seen = pane.seen;
-        if woke {
+        if woke || seen != was_seen {
             self.mark_session_dirty();
         }
 
@@ -4372,6 +4394,202 @@ mod tests {
             session_ref: None,
         });
         assert_eq!(snoozed(&state), None, "a different agent took the pane");
+    }
+
+    #[test]
+    fn read_state_changes_mark_the_session_dirty() {
+        let mut state = app_with_workspaces(&["active", "background"]);
+        state.active = Some(0);
+        let pane_id = state.workspaces[1].tabs[0].root_pane;
+        report_worker_state(&mut state, pane_id, AgentState::Working, 1);
+
+        state.session_dirty = false;
+        report_worker_state(&mut state, pane_id, AgentState::Idle, 2);
+        assert!(!state.workspaces[1].panes[&pane_id].seen);
+        assert!(state.session_dirty, "an unattended completion is saved");
+
+        state.session_dirty = false;
+        report_worker_state(&mut state, pane_id, AgentState::Working, 3);
+        assert!(state.workspaces[1].panes[&pane_id].seen);
+        assert!(state.session_dirty, "new work reading the pane is saved");
+
+        state.session_dirty = false;
+        report_worker_state(&mut state, pane_id, AgentState::Blocked, 4);
+        assert!(
+            !state.session_dirty,
+            "a status change that keeps the pane read saves nothing new"
+        );
+
+        report_worker_state(&mut state, pane_id, AgentState::Idle, 5);
+        assert!(!state.workspaces[1].panes[&pane_id].seen);
+        state.session_dirty = false;
+        state.handle_app_event(AppEvent::HookStateReported {
+            pane_id,
+            source: "custom:worker".into(),
+            agent_label: "other".into(),
+            state: AgentState::Idle,
+            message: None,
+            seq: Some(6),
+            session_ref: None,
+        });
+        assert!(state.workspaces[1].panes[&pane_id].seen);
+        assert!(
+            state.session_dirty,
+            "reading a replaced agent's pane is saved"
+        );
+    }
+
+    fn detect_agent(
+        state: &mut AppState,
+        pane_id: PaneId,
+        agent: Option<crate::detect::Agent>,
+        agent_state: AgentState,
+    ) {
+        state.update_terminal_state(pane_id, |terminal| {
+            Some(terminal.set_detected_state_with_screen_signals_at(
+                agent,
+                agent_state,
+                false,
+                false,
+                false,
+                false,
+                std::time::Instant::now(),
+            ))
+        });
+    }
+
+    /// A background pane restored unread and snoozed whose pi is resuming.
+    fn restored_resuming_pane() -> (AppState, PaneId) {
+        let mut state = app_with_workspaces(&["active", "background"]);
+        state.active = Some(0);
+        let pane_id = state.workspaces[1].tabs[0].root_pane;
+        detect_agent(
+            &mut state,
+            pane_id,
+            Some(crate::detect::Agent::Pi),
+            AgentState::Idle,
+        );
+        let terminal_id = state.workspaces[1].terminal_id(pane_id).unwrap().clone();
+        state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .persisted_agent_session = Some(crate::agent_resume::PersistedAgentSession {
+            source: "custom:pi".into(),
+            agent: "pi".into(),
+            session_ref: crate::agent_resume::AgentSessionRef::path(pi_session_path("saved"))
+                .unwrap(),
+        });
+        let pane = state.workspaces[1].pane_state_mut(pane_id).unwrap();
+        pane.seen = false;
+        pane.snoozed_at = Some(100);
+        pane.resuming_agent = Some(crate::detect::Agent::Pi);
+        (state, pane_id)
+    }
+
+    fn pi_session_path(name: &str) -> String {
+        let file = format!("{name}.jsonl");
+        std::env::current_dir()
+            .unwrap()
+            .join(file)
+            .display()
+            .to_string()
+    }
+
+    fn report_pi_idle_session(state: &mut AppState, pane_id: PaneId, session: &str) {
+        state.handle_app_event(AppEvent::HookStateReported {
+            pane_id,
+            source: "custom:pi".into(),
+            agent_label: "pi".into(),
+            state: AgentState::Idle,
+            message: None,
+            seq: Some(1),
+            session_ref: crate::agent_resume::AgentSessionRef::path(pi_session_path(session)),
+        });
+    }
+
+    #[test]
+    fn restored_pane_keeps_read_and_snooze_state_while_its_agent_resumes() {
+        let (mut state, pane_id) = restored_resuming_pane();
+        let pane = |state: &AppState| {
+            let pane = &state.workspaces[1].panes[&pane_id];
+            (pane.seen, pane.snoozed_at, pane.resuming_agent)
+        };
+        let pi = Some(crate::detect::Agent::Pi);
+
+        detect_agent(&mut state, pane_id, None, AgentState::Unknown);
+        assert_eq!(pane(&state), (false, Some(100), pi), "the startup gap");
+        detect_agent(&mut state, pane_id, pi, AgentState::Unknown);
+        assert_eq!(pane(&state), (false, Some(100), pi), "pi seen, not ready");
+
+        detect_agent(&mut state, pane_id, pi, AgentState::Idle);
+        assert_eq!(
+            pane(&state),
+            (false, Some(100), None),
+            "the resumed agent is still done and snoozed"
+        );
+
+        detect_agent(&mut state, pane_id, None, AgentState::Unknown);
+        assert_eq!(
+            pane(&state),
+            (true, None, None),
+            "once resumed, losing the agent ends its session as usual"
+        );
+    }
+
+    #[test]
+    fn restored_pane_stays_done_and_snoozed_when_pi_reports_its_saved_session() {
+        let (mut state, pane_id) = restored_resuming_pane();
+        detect_agent(&mut state, pane_id, None, AgentState::Unknown);
+        report_pi_idle_session(&mut state, pane_id, "saved");
+
+        let pane = &state.workspaces[1].panes[&pane_id];
+        assert_eq!(
+            (pane.seen, pane.snoozed_at, pane.resuming_agent),
+            (false, Some(100), None)
+        );
+    }
+
+    type EndResumeGap = fn(&mut AppState, PaneId);
+
+    #[test]
+    fn restored_pane_reads_and_wakes_when_its_resume_gap_ends_otherwise() {
+        let cases: [(&str, EndResumeGap); 3] = [
+            (
+                "another agent takes over, still starting",
+                |state, pane_id| {
+                    detect_agent(
+                        state,
+                        pane_id,
+                        Some(crate::detect::Agent::Claude),
+                        AgentState::Unknown,
+                    )
+                },
+            ),
+            ("the resumed agent asks for input", |state, pane_id| {
+                detect_agent(
+                    state,
+                    pane_id,
+                    Some(crate::detect::Agent::Pi),
+                    AgentState::Blocked,
+                )
+            }),
+            ("pi starts a new session", |state, pane_id| {
+                report_pi_idle_session(state, pane_id, "new")
+            }),
+        ];
+        for (case, end_gap) in cases {
+            let (mut state, pane_id) = restored_resuming_pane();
+            detect_agent(&mut state, pane_id, None, AgentState::Unknown);
+            end_gap(&mut state, pane_id);
+
+            let pane = &state.workspaces[1].panes[&pane_id];
+            assert_eq!(
+                (pane.seen, pane.snoozed_at, pane.resuming_agent),
+                (true, None, None),
+                "{case}"
+            );
+        }
     }
 
     #[test]

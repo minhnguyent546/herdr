@@ -1,4 +1,4 @@
-use crate::detect::AgentState;
+use crate::detect::{Agent, AgentState};
 use crate::terminal::TerminalId;
 
 /// Viewport state for a pane.
@@ -15,6 +15,10 @@ pub struct PaneState {
     /// Cleared by an explicit wake, when the agent becomes blocked, and when
     /// the snoozed agent session ends or does not come back after a restore.
     pub snoozed_at: Option<u64>,
+    /// Agent that an unread or snoozed restored pane is resuming. Until that
+    /// agent is detected again, the startup gap (no agent, unknown state)
+    /// keeps the pane's read and snooze state.
+    pub resuming_agent: Option<Agent>,
 }
 
 impl PaneState {
@@ -24,6 +28,7 @@ impl PaneState {
             seen: true,
             right_click_passthrough: false,
             snoozed_at: None,
+            resuming_agent: None,
         }
     }
 

@@ -260,6 +260,7 @@ impl App {
                 terminal.restore_error = Some("Saved directory is unavailable. Restore the directory and restart this session.".into());
                 terminal.revision = terminal.revision.saturating_add(1);
             }
+            self.end_agent_resume_gap(pane_id);
             return true;
         }
 
@@ -291,6 +292,7 @@ impl App {
                     terminal.restore_error = Some(format!("Could not start the saved shell: {err}. Fix the shell configuration and restart this session."));
                     terminal.revision = terminal.revision.saturating_add(1);
                 }
+                self.end_agent_resume_gap(pane_id);
                 return true;
             }
         };
@@ -315,6 +317,17 @@ impl App {
             terminal.respawn_shell_on_exit = false;
         }
         true
+    }
+
+    /// The saved agent is not coming back, so the next agent in the pane
+    /// starts a new session under the normal read and snooze rules.
+    fn end_agent_resume_gap(&mut self, pane_id: crate::layout::PaneId) {
+        let Some(ws_idx) = self.find_pane(pane_id).map(|(ws_idx, _)| ws_idx) else {
+            return;
+        };
+        if let Some(pane) = self.state.workspaces[ws_idx].pane_state_mut(pane_id) {
+            pane.resuming_agent = None;
+        }
     }
 }
 
@@ -502,6 +515,10 @@ mod tests {
             app.state.workspaces = vec![workspace];
             app.state.active = Some(0);
             app.state.ensure_test_terminals();
+            app.state.workspaces[0]
+                .pane_state_mut(pane_id)
+                .unwrap()
+                .resuming_agent = Some(crate::detect::Agent::Codex);
             if missing_shell {
                 app.state.default_shell = "__herdr_missing_resume_shell__".into();
             }
@@ -529,6 +546,10 @@ mod tests {
             assert!(terminal.pending_agent_resume_plan.is_none());
             assert_eq!(terminal.persisted_agent_session.as_ref(), Some(&session));
             assert!(terminal.restore_error.is_some());
+            assert_eq!(
+                app.state.workspaces[0].panes[&pane_id].resuming_agent, None,
+                "the next agent in the pane is a new session"
+            );
             assert!(!app.has_pending_agent_resumes());
             assert!(!app.start_pending_agent_resume_for_terminal(&terminal_id, 24, 80, true));
         }
