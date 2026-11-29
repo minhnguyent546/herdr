@@ -612,6 +612,40 @@ impl AppState {
         true
     }
 
+    /// Park a pane until the user wakes it. Snoozing reads any unread
+    /// completion. Callers refuse blocked panes first, since a snoozed pane
+    /// must never hide a request for input. An already snoozed pane keeps its
+    /// original time.
+    pub(crate) fn snooze_pane_at(&mut self, ws_idx: usize, pane_id: PaneId, now: u64) -> bool {
+        let Some(pane) = self
+            .workspaces
+            .get_mut(ws_idx)
+            .and_then(|workspace| workspace.pane_state_mut(pane_id))
+        else {
+            return false;
+        };
+        if pane.snoozed_at.is_some() {
+            return false;
+        }
+        pane.snoozed_at = Some(now);
+        pane.seen = true;
+        self.pending_agent_notifications.remove(&pane_id);
+        self.mark_session_dirty();
+        true
+    }
+
+    pub(crate) fn wake_pane(&mut self, ws_idx: usize, pane_id: PaneId) -> bool {
+        let woke = self
+            .workspaces
+            .get_mut(ws_idx)
+            .and_then(|workspace| workspace.pane_state_mut(pane_id))
+            .is_some_and(|pane| pane.snoozed_at.take().is_some());
+        if woke {
+            self.mark_session_dirty();
+        }
+        woke
+    }
+
     pub fn move_workspace(&mut self, source_idx: usize, insert_idx: usize) -> bool {
         if source_idx >= self.workspaces.len() || insert_idx > self.workspaces.len() {
             return false;
@@ -1901,7 +1935,12 @@ impl AppState {
         };
         if completion_reset {
             self.pending_agent_notifications.remove(&pane_id);
-            self.workspaces[ws_idx].pane_state_mut(pane_id)?.seen = true;
+            let pane = self.workspaces[ws_idx].pane_state_mut(pane_id)?;
+            pane.seen = true;
+            // A snooze parks the agent session the user saw, not later ones.
+            if pane.snoozed_at.take().is_some() {
+                self.mark_session_dirty();
+            }
         }
         if mutation.session_ref_changed || managed_changed || agent_name_changed {
             self.mark_session_dirty();
@@ -2002,7 +2041,12 @@ impl AppState {
         } else if !suppress_completion && is_completion_transition(change) {
             pane.seen = pane_is_attended;
         }
+        // A snoozed pane must never hide a request for input.
+        let woke = change.state == AgentState::Blocked && pane.snoozed_at.take().is_some();
         let seen = pane.seen;
+        if woke {
+            self.mark_session_dirty();
+        }
 
         if !suppress_completion {
             if let Some(delivery) =
@@ -4223,6 +4267,127 @@ mod tests {
         report(&mut state, AgentState::Idle, 4);
         assert!(seen(&state), "a repeat does not undo the read");
         assert!(state.toast.is_none(), "a repeat does not notify again");
+    }
+
+    fn report_worker_state(
+        state: &mut AppState,
+        pane_id: PaneId,
+        agent_state: AgentState,
+        seq: u64,
+    ) {
+        state.handle_app_event(AppEvent::HookStateReported {
+            pane_id,
+            source: "custom:worker".into(),
+            agent_label: "worker".into(),
+            state: agent_state,
+            message: None,
+            seq: Some(seq),
+            session_ref: None,
+        });
+    }
+
+    #[test]
+    fn snoozed_pane_stays_read_through_work_until_it_is_woken() {
+        let mut state = app_with_workspaces(&["active", "background"]);
+        state.active = Some(0);
+        state.toast_config.delay_seconds = 5;
+        let pane_id = state.workspaces[1].tabs[0].root_pane;
+        let pane = |state: &AppState| {
+            let pane = &state.workspaces[1].panes[&pane_id];
+            (pane.seen, pane.snoozed_at)
+        };
+        report_worker_state(&mut state, pane_id, AgentState::Working, 1);
+        report_worker_state(&mut state, pane_id, AgentState::Idle, 2);
+        assert_eq!(pane(&state), (false, None), "an unattended completion");
+        assert!(state.pending_agent_notifications.contains_key(&pane_id));
+
+        state.session_dirty = false;
+        assert!(state.snooze_pane_at(1, pane_id, 100));
+        assert_eq!(pane(&state), (true, Some(100)), "snoozing reads it");
+        assert!(state.session_dirty, "snooze state is saved");
+        assert!(
+            !state.pending_agent_notifications.contains_key(&pane_id),
+            "a snoozed pane drops its delayed completion toast"
+        );
+        assert!(!state.snooze_pane_at(1, pane_id, 200));
+        assert_eq!(
+            pane(&state).1,
+            Some(100),
+            "a repeat keeps the original time"
+        );
+
+        report_worker_state(&mut state, pane_id, AgentState::Working, 3);
+        report_worker_state(&mut state, pane_id, AgentState::Idle, 4);
+        assert_eq!(pane(&state), (false, Some(100)), "the completion is kept");
+        assert_eq!(
+            state.workspaces[1].aggregate_state(&state.terminals),
+            (AgentState::Idle, true),
+            "a snoozed pane does not raise its workspace to done"
+        );
+
+        state.session_dirty = false;
+        assert!(state.wake_pane(1, pane_id));
+        assert_eq!(pane(&state), (false, None));
+        assert!(state.session_dirty, "waking is saved");
+        assert_eq!(
+            state.workspaces[1].aggregate_state(&state.terminals),
+            (AgentState::Idle, false),
+            "a completion made while snoozed shows once woken"
+        );
+        assert!(
+            !state.wake_pane(1, pane_id),
+            "waking an awake pane changes nothing"
+        );
+    }
+
+    #[test]
+    fn a_new_agent_session_in_the_pane_is_not_snoozed() {
+        let mut state = app_with_workspaces(&["active", "background"]);
+        state.active = Some(0);
+        let pane_id = state.workspaces[1].tabs[0].root_pane;
+        let snoozed = |state: &AppState| state.workspaces[1].panes[&pane_id].snoozed_at;
+
+        report_worker_state(&mut state, pane_id, AgentState::Idle, 1);
+        assert!(state.snooze_pane_at(1, pane_id, 100));
+        state.session_dirty = false;
+        state.handle_app_event(AppEvent::HookAgentReleased {
+            pane_id,
+            source: "custom:worker".into(),
+            agent_label: "worker".into(),
+            known_agent: None,
+            seq: Some(2),
+        });
+        assert_eq!(snoozed(&state), None, "the snoozed agent exited");
+        assert!(state.session_dirty, "the cleared snooze is saved");
+
+        report_worker_state(&mut state, pane_id, AgentState::Idle, 3);
+        assert!(state.snooze_pane_at(1, pane_id, 200));
+        state.handle_app_event(AppEvent::HookStateReported {
+            pane_id,
+            source: "custom:worker".into(),
+            agent_label: "other".into(),
+            state: AgentState::Idle,
+            message: None,
+            seq: Some(4),
+            session_ref: None,
+        });
+        assert_eq!(snoozed(&state), None, "a different agent took the pane");
+    }
+
+    #[test]
+    fn a_blocked_agent_wakes_its_snoozed_pane() {
+        let mut state = app_with_workspaces(&["active", "background"]);
+        state.active = Some(0);
+        let pane_id = state.workspaces[1].tabs[0].root_pane;
+        report_worker_state(&mut state, pane_id, AgentState::Working, 1);
+        assert!(state.snooze_pane_at(1, pane_id, 100));
+
+        report_worker_state(&mut state, pane_id, AgentState::Idle, 2);
+        assert_eq!(state.workspaces[1].panes[&pane_id].snoozed_at, Some(100));
+        state.session_dirty = false;
+        report_worker_state(&mut state, pane_id, AgentState::Blocked, 3);
+        assert_eq!(state.workspaces[1].panes[&pane_id].snoozed_at, None);
+        assert!(state.session_dirty, "the wake is saved");
     }
 
     #[test]

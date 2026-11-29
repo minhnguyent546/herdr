@@ -635,6 +635,9 @@ fn mobile_items(
             });
         }
         for row in agents {
+            let snoozed_at = row
+                .snoozed_at()
+                .filter(|_| super::shows_snoozed_status(row.agent.agent_status, true));
             let endpoint = row.endpoint;
             let agent = row.agent;
             let workspace = endpoint
@@ -667,8 +670,9 @@ fn mobile_items(
                 detail.push(tab.label.clone());
             }
             let status_key = status_text(agent.agent_status);
-            detail.push(
-                agent
+            detail.push(match snoozed_at {
+                Some(snoozed_at) => super::snoozed_label(snoozed_at, crate::pane::unix_now_secs()),
+                None => agent
                     .state_labels
                     .iter()
                     .find(|(key, _)| key == status_key)
@@ -680,7 +684,7 @@ fn mobile_items(
                             status_key.to_owned()
                         }
                     }),
-            );
+            });
             detail.push(agent_label.to_owned());
             if endpoint.stale() {
                 detail.push(mobile_endpoint_state(endpoint.status).to_owned());
@@ -700,17 +704,25 @@ fn mobile_items(
             } else {
                 Modifier::empty()
             };
+            let (icon, icon_color) = if snoozed_at.is_some() {
+                (super::SNOOZED_ICON, palette.mauve)
+            } else {
+                (
+                    status_icon(agent.agent_status, config.status_indicators),
+                    status_color(agent.agent_status, palette),
+                )
+            };
             items.push(MobileItem {
                 lines: vec![
                     Line::from(vec![
                         Span::styled("  ", Style::default().bg(background)),
                         Span::styled(
-                            status_icon(agent.agent_status, config.status_indicators),
+                            icon,
                             Style::default()
                                 .fg(if endpoint.stale() {
                                     palette.overlay0
                                 } else {
-                                    status_color(agent.agent_status, palette)
+                                    icon_color
                                 })
                                 .bg(background)
                                 .add_modifier(dim),

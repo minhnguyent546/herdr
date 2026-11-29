@@ -440,6 +440,20 @@ fn restore_workspace(
     )
 }
 
+/// `agent_returns` is false when the pane comes back as a plain shell, which
+/// must not inherit the saved agent's snooze.
+fn restored_pane_state(
+    terminal_id: TerminalId,
+    saved: Option<&super::snapshot::PaneSnapshot>,
+    agent_returns: bool,
+) -> PaneState {
+    let mut pane = PaneState::new(terminal_id);
+    pane.snoozed_at = saved
+        .filter(|_| agent_returns)
+        .and_then(|saved| saved.snoozed_at);
+    pane
+}
+
 fn unavailable_restored_terminal(
     pane: Option<&super::snapshot::PaneSnapshot>,
     cwd: PathBuf,
@@ -527,7 +541,10 @@ fn restore_tab(
                 "Saved directory is unavailable. Restore the directory and restart this session."
                     .into(),
             );
-            panes.insert(*id, PaneState::new(terminal.id.clone()));
+            panes.insert(
+                *id,
+                restored_pane_state(terminal.id.clone(), saved_pane, false),
+            );
             terminals.push(terminal);
             continue;
         }
@@ -620,7 +637,7 @@ fn restore_tab(
                     std::time::Instant::now(),
                 );
             }
-            panes.insert(*id, PaneState::new(terminal_id));
+            panes.insert(*id, restored_pane_state(terminal_id, saved_pane, true));
             terminals.push(terminal);
             continue;
         }
@@ -726,7 +743,11 @@ fn restore_tab(
                 if let Some(agent_state) = handoff_agent_state {
                     terminal.restore_handoff_agent_state(agent_state);
                 }
-                panes.insert(*id, PaneState::new(terminal_id.clone()));
+                panes.insert(
+                    *id,
+                    // A resume plan without an import took the native path above.
+                    restored_pane_state(terminal_id.clone(), saved_pane, was_imported),
+                );
                 terminal_runtimes.insert(terminal_id, runtime);
                 terminals.push(terminal);
             }
@@ -754,7 +775,10 @@ fn restore_tab(
                         saved_pane, cwd,
                         format!("Could not start the saved shell: {e}. Fix the shell configuration and restart this session."),
                     );
-                    panes.insert(*id, PaneState::new(terminal.id.clone()));
+                    panes.insert(
+                        *id,
+                        restored_pane_state(terminal.id.clone(), saved_pane, false),
+                    );
                     terminals.push(terminal);
                 }
             }
@@ -1554,6 +1578,7 @@ mod tests {
                             }),
                             agent_resume: None,
                             launch_argv: None,
+                            snoozed_at: None,
                         },
                     )]),
                     zoomed: false,
@@ -1604,6 +1629,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restore_keeps_a_snooze_only_when_the_agent_resumes() {
+        let resumable = super::super::snapshot::PaneAgentSessionSnapshot {
+            source: "herdr:pi".into(),
+            agent: "pi".into(),
+            kind: crate::agent_resume::AgentSessionRefKind::Path,
+            value: test_session_path("pi-session.jsonl"),
+        };
+        assert_eq!(
+            restored_snooze(Some(resumable)).await,
+            Some(1_234),
+            "the resumed agent is still snoozed"
+        );
+        assert_eq!(
+            restored_snooze(None).await,
+            None,
+            "a pane restored as a plain shell is not snoozed"
+        );
+    }
+
+    async fn restored_snooze(
+        agent_session: Option<super::super::snapshot::PaneAgentSessionSnapshot>,
+    ) -> Option<u64> {
+        let cwd = std::env::current_dir().unwrap();
+        let snapshot = SessionSnapshot {
+            version: super::super::snapshot::SNAPSHOT_VERSION,
+            workspaces: vec![WorkspaceSnapshot {
+                id: Some("workspace".into()),
+                custom_name: None,
+                identity_cwd: cwd.clone(),
+                worktree_space: None,
+                public_pane_numbers: HashMap::new(),
+                next_public_pane_number: 0,
+                public_tab_numbers: Vec::new(),
+                next_public_tab_number: 0,
+                tabs: vec![TabSnapshot {
+                    custom_name: None,
+                    layout: LayoutSnapshot::Pane(0),
+                    panes: HashMap::from([(
+                        0,
+                        super::super::snapshot::PaneSnapshot {
+                            cwd,
+                            label: None,
+                            agent_name: None,
+                            managed_agent_kind: None,
+                            agent_session,
+                            agent_resume: None,
+                            launch_argv: None,
+                            snoozed_at: Some(1_234),
+                        },
+                    )]),
+                    zoomed: false,
+                    focused: Some(0),
+                    root_pane: Some(0),
+                }],
+                active_tab: 0,
+            }],
+            active: Some(0),
+            selected: 0,
+            sidebar_width: None,
+            sidebar_section_split: None,
+            collapsed_space_keys: Default::default(),
+        };
+        let (events, _event_rx) = mpsc::channel(4);
+
+        let (workspaces, _terminals, _runtimes) = restore(
+            &snapshot,
+            None,
+            24,
+            80,
+            0,
+            test_restore_shell(),
+            crate::config::ShellModeConfig::NonLogin,
+            true,
+            events,
+            Arc::new(Notify::new()),
+            Arc::new(RenderSignal::new()),
+        );
+
+        workspaces[0].tabs[0]
+            .panes
+            .values()
+            .next()
+            .expect("restored pane should exist")
+            .snoozed_at
+    }
+
+    #[tokio::test]
     async fn restore_preserves_public_id_mapping_after_pane_id_remap() {
         let cwd = std::env::current_dir().unwrap();
         let snapshot = SessionSnapshot {
@@ -1636,6 +1748,7 @@ mod tests {
                                 agent_session: None,
                                 agent_resume: None,
                                 launch_argv: None,
+                                snoozed_at: None,
                             },
                         ),
                         (
@@ -1648,6 +1761,7 @@ mod tests {
                                 agent_session: None,
                                 agent_resume: None,
                                 launch_argv: None,
+                                snoozed_at: None,
                             },
                         ),
                     ]),
@@ -1702,6 +1816,7 @@ mod tests {
                     agent_session: None,
                     agent_resume: None,
                     launch_argv: None,
+                    snoozed_at: None,
                 },
             )
         };
@@ -1718,6 +1833,7 @@ mod tests {
             }),
             agent_resume: None,
             launch_argv: None,
+            snoozed_at: None,
         };
         let snapshot = SessionSnapshot {
             version: super::super::snapshot::SNAPSHOT_VERSION,
@@ -1870,6 +1986,7 @@ mod tests {
                             }),
                             agent_resume: None,
                             launch_argv: None,
+                            snoozed_at: None,
                         },
                     )]),
                     zoomed: false,
@@ -1940,6 +2057,65 @@ mod tests {
             handoff_runtimes.is_empty(),
             "handoff restore should not replace pending native agent resume with a shell runtime"
         );
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn live_handoff_keeps_a_pane_snoozed() {
+        let (snapshot, _) = snapshot_with_saved_pane_history();
+        let (events, _events_rx) = mpsc::channel(32);
+        let (mut workspaces, terminals, runtimes) = restore(
+            &snapshot,
+            None,
+            24,
+            80,
+            4096,
+            test_restore_shell(),
+            crate::config::ShellModeConfig::NonLogin,
+            false,
+            events.clone(),
+            Arc::new(Notify::new()),
+            Arc::new(RenderSignal::new()),
+        );
+        let pane_id = workspaces[0].tabs[0].panes.keys().next().copied().unwrap();
+        workspaces[0]
+            .pane_state_mut(pane_id)
+            .expect("restored pane should exist")
+            .snoozed_at = Some(77);
+        let runtimes = crate::terminal::TerminalRuntimeRegistry::from(runtimes);
+        let snapshot = crate::persist::capture(&workspaces, &terminals, &runtimes, Some(0), 0);
+        let runtime = runtimes.values().next().unwrap();
+        runtime
+            .pause_handoff_reader(std::time::Duration::from_secs(2))
+            .unwrap();
+        let state = runtime.handoff_runtime_state(pane_id.raw());
+        let state = serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
+        let mut imports = HashMap::from([(
+            pane_id.raw(),
+            crate::handoff_runtime::ImportedHandoffRuntime {
+                master_fd: runtime.duplicate_handoff_fd().unwrap(),
+                state,
+            },
+        )]);
+        let (restored, _restored_terminals, restored_runtimes) = restore_handoff(
+            &snapshot,
+            4096,
+            test_restore_shell(),
+            crate::config::ShellModeConfig::NonLogin,
+            &mut imports,
+            events,
+            Arc::new(Notify::new()),
+            Arc::new(RenderSignal::new()),
+        )
+        .unwrap();
+        drop(restored_runtimes);
+        drop(runtimes);
+        let pane = restored[0].tabs[0]
+            .panes
+            .values()
+            .next()
+            .expect("handed-off pane should exist");
+        assert_eq!(pane.snoozed_at, Some(77), "the live pane keeps its snooze");
     }
 
     #[tokio::test]
@@ -2176,6 +2352,7 @@ mod tests {
                 agent_session: None,
                 agent_resume: None,
                 launch_argv: None,
+                snoozed_at: None,
             },
         );
         let mut history = SessionHistorySnapshot {

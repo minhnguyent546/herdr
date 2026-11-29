@@ -193,6 +193,10 @@ pub enum Method {
     PaneLinkResolve(PaneLinkActivateParams),
     #[serde(rename = "pane.mark_unread")]
     PaneMarkUnread(PaneTarget),
+    #[serde(rename = "pane.snooze")]
+    PaneSnooze(PaneTarget),
+    #[serde(rename = "pane.wake")]
+    PaneWake(PaneTarget),
     #[serde(rename = "pane.rename")]
     PaneRename(PaneRenameParams),
     #[serde(rename = "pane.send_text")]

@@ -48,6 +48,10 @@ pub struct EndpointAgentCompletions {
 pub struct EndpointPaneAttention {
     pub boot_id: String,
     pub revision: u64,
+    /// Snoozed panes with the Unix time each was snoozed. Servers without
+    /// snoozing omit it.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub snoozed_at: std::collections::BTreeMap<String, u64>,
 }
 
 fn default_true() -> bool {

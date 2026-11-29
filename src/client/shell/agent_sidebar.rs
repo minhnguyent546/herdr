@@ -13,6 +13,8 @@ use super::*;
 pub(super) struct AgentRow {
     pub(super) pane_id: String,
     pub(super) status: crate::api::schema::AgentStatus,
+    /// The agent is snoozed and at rest, so the row shows the snoozed glyph.
+    pub(super) snoozed: bool,
     pub(super) focused: bool,
     pub(super) rows: Vec<Vec<crate::ui::ResolvedToken>>,
 }
@@ -20,6 +22,7 @@ pub(super) struct AgentRow {
 pub(super) fn ordered_agent_pane_ids(
     snapshot: &ClientShellSnapshot,
     sort: crate::config::AgentPanelSortConfig,
+    snoozed: &std::collections::BTreeMap<String, u64>,
 ) -> Vec<String> {
     if snapshot.agent_view_label.is_some() {
         return snapshot
@@ -38,7 +41,10 @@ pub(super) fn ordered_agent_pane_ids(
     if sort == crate::config::AgentPanelSortConfig::Priority {
         agents.sort_by_key(|agent| {
             (
-                std::cmp::Reverse(status_priority(agent.agent_status)),
+                std::cmp::Reverse(agent_attention_rank(
+                    agent.agent_status,
+                    snoozed.contains_key(&agent.pane_id),
+                )),
                 std::cmp::Reverse(agent.state_change_seq),
             )
         });
@@ -54,6 +60,7 @@ pub(super) fn render_agent_panel(
     area: Rect,
     snapshot: &ClientShellSnapshot,
     config: &ClientShellConfig,
+    snoozed: &std::collections::BTreeMap<String, u64>,
     agent_scroll: &mut usize,
     hits: &mut ShellHitMap,
 ) {
@@ -67,7 +74,7 @@ pub(super) fn render_agent_panel(
         return;
     }
 
-    let rows = agent_rows(snapshot, config, None);
+    let rows = agent_rows(snapshot, config, None, snoozed);
     render_agent_list(
         buffer,
         area,
@@ -238,10 +245,14 @@ pub(super) fn agent_rows(
     snapshot: &ClientShellSnapshot,
     config: &ClientShellConfig,
     machine: Option<&str>,
+    snoozed: &std::collections::BTreeMap<String, u64>,
 ) -> Vec<AgentRow> {
-    ordered_agent_pane_ids(snapshot, config.agent_panel_sort)
+    ordered_agent_pane_ids(snapshot, config.agent_panel_sort, snoozed)
         .into_iter()
-        .filter_map(|pane_id| agent_row(snapshot, &pane_id, config, machine))
+        .filter_map(|pane_id| {
+            let snoozed_at = snoozed.get(&pane_id).copied();
+            agent_row(snapshot, &pane_id, config, machine, snoozed_at)
+        })
         .collect()
 }
 
@@ -250,6 +261,7 @@ pub(super) fn agent_row(
     pane_id: &str,
     config: &ClientShellConfig,
     machine: Option<&str>,
+    snoozed_at: Option<u64>,
 ) -> Option<AgentRow> {
     let agent = snapshot
         .agents
@@ -284,10 +296,16 @@ pub(super) fn agent_row(
         .cloned()
         .collect::<HashMap<_, _>>();
     let tokens = agent.tokens.iter().cloned().collect::<HashMap<_, _>>();
-    let state_text = labels
-        .get(status_text(agent.agent_status))
-        .map(String::as_str)
-        .unwrap_or_else(|| sidebar_status_text(agent.agent_status));
+    let snoozed_text = snoozed_at
+        .filter(|_| shows_snoozed_status(agent.agent_status, true))
+        .map(|snoozed_at| snoozed_label(snoozed_at, crate::pane::unix_now_secs()));
+    let state_text = match snoozed_text.as_deref() {
+        Some(text) => text,
+        None => labels
+            .get(status_text(agent.agent_status))
+            .map(String::as_str)
+            .unwrap_or_else(|| sidebar_status_text(agent.agent_status)),
+    };
     let canonical_agent = agent
         .agent
         .as_deref()
@@ -313,6 +331,7 @@ pub(super) fn agent_row(
     Some(AgentRow {
         pane_id: agent.pane_id.clone(),
         status: agent.agent_status,
+        snoozed: snoozed_text.is_some(),
         focused: agent.focused,
         rows,
     })
@@ -339,12 +358,17 @@ pub(super) fn render_agent_row(
             .fg(palette.subtext0)
             .add_modifier(Modifier::BOLD)
     };
-    let status_style = Style::default().fg(status_color(row.status, palette));
+    let (glyph, color) = if row.snoozed {
+        (SNOOZED_ICON, palette.mauve)
+    } else {
+        (
+            status_icon(row.status, config.status_indicators),
+            status_color(row.status, palette),
+        )
+    };
+    let status_style = Style::default().fg(color);
     let secondary = Style::default().fg(palette.overlay0);
-    let icon = (
-        status_icon(row.status, config.status_indicators),
-        Style::default().fg(status_color(row.status, palette)),
-    );
+    let icon = (glyph, Style::default().fg(color));
     let rows = if row.rows.is_empty() {
         vec![vec![crate::ui::ResolvedToken {
             kind: crate::ui::ResolvedTokenKind::StateIcon,

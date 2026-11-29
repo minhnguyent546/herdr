@@ -919,17 +919,22 @@ fn render_navigator_overlay(
         }
         if let Some(status) = r.status {
             let prefix = format!("{indent}{current}");
+            let (dot, dot_color) = if r.snoozed {
+                (super::SNOOZED_ICON, p.mauve)
+            } else {
+                (status_dot(status), status_color(status, p))
+            };
             let status_style = if r.stale || ix == selected {
                 st
             } else {
-                Style::default().fg(status_color(status, p)).bg(p.panel_bg)
+                Style::default().fg(dot_color).bg(p.panel_bg)
             };
             put_text(
                 b,
                 rect.x.saturating_add(display_width(&prefix)),
                 rect.y,
-                display_width(status_dot(status)),
-                status_dot(status),
+                display_width(dot),
+                dot,
                 status_style,
             );
             let meta_style = if r.stale || ix == selected {
@@ -953,7 +958,9 @@ fn render_navigator_overlay(
                     rect.right() - 11,
                     rect.y,
                     11,
-                    if r.agent.is_some() {
+                    if r.snoozed {
+                        "snoozed"
+                    } else if r.agent.is_some() {
                         status_text(status)
                     } else {
                         "shell"

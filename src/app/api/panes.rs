@@ -1501,6 +1501,35 @@ impl App {
         encode_success(id, ResponseResult::Ok {})
     }
 
+    pub(super) fn handle_pane_snooze(&mut self, id: String, target: PaneTarget) -> String {
+        let Some((ws_idx, pane_id)) = self.parse_pane_id(&target.pane_id) else {
+            return pane_not_found(id, &target.pane_id);
+        };
+        let Some(terminal) = self.pane_terminal(ws_idx, pane_id).filter(|terminal| {
+            terminal.agent_name.is_some() || terminal.effective_agent_label().is_some()
+        }) else {
+            return encode_error(id, "pane_not_agent", "only agent panes can be snoozed");
+        };
+        if terminal.state == crate::detect::AgentState::Blocked {
+            return encode_error(
+                id,
+                "pane_blocked",
+                "pane is waiting for input, so it cannot be snoozed",
+            );
+        }
+        self.state
+            .snooze_pane_at(ws_idx, pane_id, crate::pane::unix_now_secs());
+        encode_success(id, ResponseResult::Ok {})
+    }
+
+    pub(super) fn handle_pane_wake(&mut self, id: String, target: PaneTarget) -> String {
+        let Some((ws_idx, pane_id)) = self.parse_pane_id(&target.pane_id) else {
+            return pane_not_found(id, &target.pane_id);
+        };
+        self.state.wake_pane(ws_idx, pane_id);
+        encode_success(id, ResponseResult::Ok {})
+    }
+
     pub(super) fn handle_pane_rename(&mut self, id: String, params: PaneRenameParams) -> String {
         let Some((ws_idx, pane_id)) = self.parse_pane_id(&params.pane_id) else {
             return pane_not_found(id, &params.pane_id);
@@ -2502,6 +2531,94 @@ mod tests {
 
         let error: ErrorResponse = serde_json::from_str(&response).unwrap();
         assert_eq!(error.error.code, "pane_not_found");
+    }
+
+    fn report_worker_state(app: &mut App, pane_id: PaneId, state: AgentState, seq: u64) {
+        app.state
+            .handle_app_event(crate::events::AppEvent::HookStateReported {
+                pane_id,
+                source: "custom:worker".into(),
+                agent_label: "worker".into(),
+                state,
+                message: None,
+                seq: Some(seq),
+                session_ref: None,
+            });
+    }
+
+    fn snooze_request(app: &mut App, pane_id: PaneId) -> String {
+        let pane_id = app.public_pane_id(0, pane_id).unwrap();
+        app.handle_pane_snooze("req".into(), PaneTarget { pane_id })
+    }
+
+    fn wake_request(app: &mut App, pane_id: PaneId) -> String {
+        let pane_id = app.public_pane_id(0, pane_id).unwrap();
+        app.handle_pane_wake("req".into(), PaneTarget { pane_id })
+    }
+
+    fn snoozed_at(app: &App, pane_id: PaneId) -> Option<u64> {
+        app.state.workspaces[0]
+            .pane_state(pane_id)
+            .unwrap()
+            .snoozed_at
+    }
+
+    #[test]
+    fn pane_snooze_and_wake_toggle_an_agent_pane() {
+        let (mut app, _, background) = app_with_read_panes();
+        report_worker_state(&mut app, background, AgentState::Idle, 1);
+
+        let snoozed: SuccessResponse =
+            serde_json::from_str(&snooze_request(&mut app, background)).unwrap();
+        assert!(matches!(snoozed.result, ResponseResult::Ok {}));
+        assert!(snoozed_at(&app, background).is_some());
+
+        let woken: SuccessResponse =
+            serde_json::from_str(&wake_request(&mut app, background)).unwrap();
+        assert!(matches!(woken.result, ResponseResult::Ok {}));
+        assert_eq!(snoozed_at(&app, background), None);
+
+        let repeated: SuccessResponse =
+            serde_json::from_str(&wake_request(&mut app, background)).unwrap();
+        assert!(matches!(repeated.result, ResponseResult::Ok {}));
+    }
+
+    #[test]
+    fn pane_snooze_refuses_a_blocked_agent_and_a_plain_shell() {
+        let (mut app, focused, background) = app_with_read_panes();
+        report_worker_state(&mut app, background, AgentState::Blocked, 1);
+
+        let blocked: ErrorResponse =
+            serde_json::from_str(&snooze_request(&mut app, background)).unwrap();
+        assert_eq!(blocked.error.code, "pane_blocked");
+        assert_eq!(snoozed_at(&app, background), None);
+
+        let shell: ErrorResponse =
+            serde_json::from_str(&snooze_request(&mut app, focused)).unwrap();
+        assert_eq!(shell.error.code, "pane_not_agent");
+        assert_eq!(snoozed_at(&app, focused), None);
+    }
+
+    #[test]
+    fn pane_snooze_and_wake_report_an_unknown_pane() {
+        let (mut app, _, _) = app_with_read_panes();
+        for response in [
+            app.handle_pane_snooze(
+                "req".into(),
+                PaneTarget {
+                    pane_id: "w9:p9".into(),
+                },
+            ),
+            app.handle_pane_wake(
+                "req".into(),
+                PaneTarget {
+                    pane_id: "w9:p9".into(),
+                },
+            ),
+        ] {
+            let error: ErrorResponse = serde_json::from_str(&response).unwrap();
+            assert_eq!(error.error.code, "pane_not_found");
+        }
     }
 
     fn app_with_send_key_runtime(

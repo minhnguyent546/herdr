@@ -293,6 +293,7 @@ pub(super) fn render_shell(
                 layout.sidebar,
                 snapshot,
                 config,
+                super::endpoints::active_snoozed_panes(state.endpoints, state.active_endpoint_id),
                 state
                     .selected_workspace_id
                     .map(|target| target.workspace_id.as_str()),

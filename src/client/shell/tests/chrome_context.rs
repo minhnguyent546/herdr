@@ -696,6 +696,289 @@ fn agent_row_menu_offers_swap_only_within_the_focused_tab() {
     assert!(offers_mark_unread(&items));
 }
 
+/// Re-sends the current snapshot with the server's attention companion,
+/// listing `snoozed` panes, as a snooze-aware server does.
+fn deliver_snoozed(state: &mut ClientShellState, snoozed: &[(&str, u64)]) {
+    let endpoint_id = state.active_endpoint_id.clone();
+    // Same revision and generation, so the fixture's pane surface stays current.
+    let snapshot = state.snapshot.as_deref().expect("snapshot").clone();
+    let endpoint = state
+        .endpoints
+        .iter_mut()
+        .find(|endpoint| endpoint.endpoint_id == endpoint_id)
+        .expect("active endpoint");
+    endpoint.agent_presentation.receive_pane_attention(
+        None,
+        crate::protocol::endpoint::EndpointPaneAttention {
+            boot_id: snapshot.boot_id.clone(),
+            revision: snapshot.revision,
+            snoozed_at: snoozed
+                .iter()
+                .map(|(pane_id, at)| ((*pane_id).to_owned(), *at))
+                .collect(),
+        },
+    );
+    state.set_snapshot(Box::new(snapshot));
+}
+
+/// Composes the shell and returns the agent rows top to bottom with their text.
+fn rendered_agent_rows(
+    state: &mut ClientShellState,
+) -> Vec<(String, String, Option<ratatui::style::Color>)> {
+    let frame = state.compose(106, 30).expect("shell frame");
+    let buffer = frame.to_ratatui_buffer().expect("shell buffer");
+    state
+        .hits
+        .agents
+        .clone()
+        .into_iter()
+        .map(|(rect, pane_id)| {
+            let cells = (rect.y..rect.bottom())
+                .flat_map(|y| (rect.x..rect.right()).map(move |x| (x, y)))
+                .map(|position| &buffer[position]);
+            let text = cells.clone().map(|cell| cell.symbol()).collect::<String>();
+            let glyph_color = cells
+                .into_iter()
+                .find(|cell| cell.symbol() == "◌")
+                .map(|cell| cell.fg);
+            (pane_id, text, glyph_color)
+        })
+        .collect()
+}
+
+#[test]
+fn snoozed_agent_row_shows_its_age_and_sinks_below_awake_agents() {
+    let mut state = state_with_background_agent(AgentStatus::Idle);
+    state.config.agent_panel_sort = crate::config::AgentPanelSortConfig::Priority;
+    // State text is opt-in; the default rows show only the glyph.
+    state.config.agents.rows = vec![vec![
+        crate::config::AgentSidebarToken::StateIcon,
+        crate::config::AgentSidebarToken::StateText,
+    ]];
+    let order = |rows: &[(String, String, Option<ratatui::style::Color>)]| {
+        rows.iter()
+            .map(|(pane_id, ..)| pane_id.clone())
+            .collect::<Vec<_>>()
+    };
+    // Awake idle agents sort newest first; pane_2 changed state last.
+    let awake = rendered_agent_rows(&mut state);
+    assert_eq!(order(&awake), ["pane_2", "pane_1"]);
+    assert!(awake.iter().all(|(_, text, _)| !text.contains("snoozed")));
+
+    let three_hours_ago = crate::pane::unix_now_secs() - 3 * 3_600 - 60;
+    deliver_snoozed(&mut state, &[("pane_2", three_hours_ago)]);
+
+    let rows = rendered_agent_rows(&mut state);
+    assert_eq!(order(&rows), ["pane_1", "pane_2"]);
+    let (_, text, glyph_color) = &rows[1];
+    assert!(text.contains("◌") && text.contains("snoozed 3h"), "{text}");
+    assert_eq!(*glyph_color, Some(state.config.palette.mauve));
+    assert!(!rows[0].1.contains("snoozed"), "{}", rows[0].1);
+}
+
+#[test]
+fn snoozed_agent_row_shows_live_work_instead() {
+    let mut state = state_with_background_agent(AgentStatus::Working);
+    deliver_snoozed(&mut state, &[("pane_2", crate::pane::unix_now_secs())]);
+
+    let rows = rendered_agent_rows(&mut state);
+    let (_, text, glyph_color) = rows
+        .iter()
+        .find(|(pane_id, ..)| pane_id == "pane_2")
+        .expect("pane_2 row");
+    assert!(!text.contains("snoozed") && glyph_color.is_none(), "{text}");
+}
+
+#[test]
+fn snoozed_label_counts_whole_hours_then_days() {
+    let label = super::super::snoozed_label;
+    let at = 1_000_000;
+    assert_eq!(label(at, at + 59 * 60), "snoozed");
+    assert_eq!(label(at, at + 3 * 3_600 + 5), "snoozed 3h");
+    assert_eq!(label(at, at + 6 * 86_400 + 7_000), "snoozed 6d");
+    assert_eq!(label(at, at - 10), "snoozed", "a clock behind the server");
+}
+
+/// Text of `rect` in `buffer`, and the color of its snoozed glyph if present.
+fn text_and_snoozed_glyph(
+    buffer: &ratatui::buffer::Buffer,
+    rect: Rect,
+) -> (String, Option<ratatui::style::Color>) {
+    let cells = (rect.y..rect.bottom())
+        .flat_map(|y| (rect.x..rect.right()).map(move |x| (x, y)))
+        .map(|position| &buffer[position])
+        .collect::<Vec<_>>();
+    let text = cells.iter().map(|cell| cell.symbol()).collect::<String>();
+    let glyph = cells
+        .iter()
+        .find(|cell| cell.symbol() == "◌")
+        .map(|cell| cell.fg);
+    (text, glyph)
+}
+
+fn navigator_row_for_pane_2(
+    state: &mut ClientShellState,
+) -> (String, Option<ratatui::style::Color>) {
+    let frame = state.compose(106, 30).expect("navigator frame");
+    let buffer = frame.to_ratatui_buffer().expect("navigator buffer");
+    let rect = state
+        .hits
+        .navigator_rows
+        .iter()
+        .find_map(|(rect, target)| {
+            matches!(target, ClientNavigatorTarget::Pane { pane_id, .. } if pane_id == "pane_2")
+                .then_some(*rect)
+        })
+        .expect("pane_2 navigator row");
+    text_and_snoozed_glyph(&buffer, rect)
+}
+
+/// The navigator shows agent status only for panes with a known agent kind.
+fn state_with_background_claude(status: AgentStatus) -> ClientShellState {
+    let mut state = state_with_background_agent(status);
+    let mut snapshot = state.snapshot.as_deref().expect("snapshot").clone();
+    for agent in &mut snapshot.agents {
+        agent.agent = Some("claude".into());
+    }
+    state.set_snapshot(Box::new(snapshot));
+    state
+}
+
+#[test]
+fn navigator_marks_a_snoozed_agent_at_rest_only() {
+    let mut state = state_with_background_claude(AgentStatus::Idle);
+    state.open_navigator_overlay();
+    let (awake, glyph) = navigator_row_for_pane_2(&mut state);
+    assert!(!awake.contains("snoozed") && glyph.is_none(), "{awake}");
+
+    deliver_snoozed(&mut state, &[("pane_2", crate::pane::unix_now_secs())]);
+    let (snoozed, glyph) = navigator_row_for_pane_2(&mut state);
+    assert!(snoozed.contains("snoozed"), "{snoozed}");
+    assert_eq!(glyph, Some(state.config.palette.mauve));
+
+    let mut state = state_with_background_claude(AgentStatus::Working);
+    deliver_snoozed(&mut state, &[("pane_2", crate::pane::unix_now_secs())]);
+    state.open_navigator_overlay();
+    let (working, glyph) = navigator_row_for_pane_2(&mut state);
+    assert!(
+        working.contains("working") && !working.contains("snoozed") && glyph.is_none(),
+        "{working}"
+    );
+}
+
+#[test]
+fn mobile_switcher_marks_a_snoozed_agent_with_its_age() {
+    let mut state = state_with_background_agent(AgentStatus::Idle);
+    deliver_snoozed(
+        &mut state,
+        &[("pane_2", crate::pane::unix_now_secs() - 3 * 3_600 - 60)],
+    );
+    state.compose(44, 20).expect("mobile header");
+    let switch = state.hits.mobile_switch;
+    state.handle_raw_events(vec![RawInputEvent::Mouse(crossterm::event::MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: switch.x,
+        row: switch.y,
+        modifiers: KeyModifiers::empty(),
+    })]);
+    let frame = state.compose(44, 20).expect("mobile switcher");
+    let buffer = frame.to_ratatui_buffer().expect("mobile buffer");
+    let row = |pane: &str| {
+        let rect = state
+            .hits
+            .mobile_targets
+            .iter()
+            .find_map(|(rect, target)| {
+                matches!(target, ClientMobileTarget::Agent { pane_id, .. } if pane_id == pane)
+                    .then_some(*rect)
+            })
+            .expect("agent row");
+        text_and_snoozed_glyph(&buffer, rect)
+    };
+
+    let (snoozed, glyph) = row("pane_2");
+    assert!(snoozed.contains("snoozed 3h"), "{snoozed}");
+    assert_eq!(glyph, Some(state.config.palette.mauve));
+    let (awake, glyph) = row("pane_1");
+    assert!(!awake.contains("snoozed") && glyph.is_none(), "{awake}");
+}
+
+fn menu_action(items: &[ClientContextMenuItem], action: ClientContextMenuAction) -> bool {
+    items.iter().any(|item| item.action == action)
+}
+
+#[test]
+fn agent_row_menu_snoozes_an_awake_agent_and_wakes_a_snoozed_one() {
+    let mut awake = state_with_background_agent(AgentStatus::Idle);
+    let items = right_click_agent_row(&mut awake, "pane_2");
+    assert!(menu_action(&items, ClientContextMenuAction::Snooze));
+    assert!(!menu_action(&items, ClientContextMenuAction::Wake));
+    assert!(menu_action(&items, ClientContextMenuAction::MarkUnread));
+    let index = items
+        .iter()
+        .position(|item| item.action == ClientContextMenuAction::Snooze)
+        .unwrap();
+    assert_eq!(items[index].label, "Snooze");
+    awake.compose(106, 30).expect("pane context menu");
+    let item = awake.hits.context_menu_rows[index].0;
+    let outcome = awake.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: item.x + 1,
+        row: item.y,
+        modifiers: KeyModifiers::empty(),
+    })]);
+    let [ClientShellAction::Endpoint { request, .. }] = &outcome.actions[..] else {
+        panic!("snooze should use the endpoint API");
+    };
+    assert!(matches!(
+        &request.method,
+        crate::api::schema::Method::PaneSnooze(target) if target.pane_id == "pane_2"
+    ));
+
+    let mut snoozed = state_with_background_agent(AgentStatus::Idle);
+    deliver_snoozed(&mut snoozed, &[("pane_2", 1)]);
+    let items = right_click_agent_row(&mut snoozed, "pane_2");
+    assert!(menu_action(&items, ClientContextMenuAction::Wake));
+    assert!(!menu_action(&items, ClientContextMenuAction::Snooze));
+    assert!(
+        !menu_action(&items, ClientContextMenuAction::MarkUnread),
+        "a snoozed pane would not show as unread"
+    );
+    let index = items
+        .iter()
+        .position(|item| item.action == ClientContextMenuAction::Wake)
+        .unwrap();
+    snoozed.compose(106, 30).expect("pane context menu");
+    let item = snoozed.hits.context_menu_rows[index].0;
+    let outcome = snoozed.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: item.x + 1,
+        row: item.y,
+        modifiers: KeyModifiers::empty(),
+    })]);
+    let [ClientShellAction::Endpoint { request, .. }] = &outcome.actions[..] else {
+        panic!("wake should use the endpoint API");
+    };
+    assert!(matches!(
+        &request.method,
+        crate::api::schema::Method::PaneWake(target) if target.pane_id == "pane_2"
+    ));
+}
+
+#[test]
+fn agent_row_menu_hides_snooze_when_it_cannot_apply() {
+    let mut blocked = state_with_background_agent(AgentStatus::Blocked);
+    let items = right_click_agent_row(&mut blocked, "pane_2");
+    assert!(!menu_action(&items, ClientContextMenuAction::Snooze));
+
+    let mut stock_server = state_with_background_agent(AgentStatus::Idle);
+    stock_server.set_endpoint_methods(Some(vec!["pane.focus".into(), "pane.rename".into()]));
+    deliver_snoozed(&mut stock_server, &[("pane_2", 1)]);
+    let items = right_click_agent_row(&mut stock_server, "pane_2");
+    assert!(!menu_action(&items, ClientContextMenuAction::Snooze));
+    assert!(!menu_action(&items, ClientContextMenuAction::Wake));
+}
+
 #[test]
 fn pane_border_unread_marker_matches_the_sidebar_done_indicator() {
     let palette = crate::app::state::Palette::catppuccin();

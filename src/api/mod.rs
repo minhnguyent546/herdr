@@ -64,6 +64,8 @@ pub(crate) fn request_changes_ui(request: &Request) -> bool {
             | Method::PaneFocus(_)
             | Method::PaneInputSet(_)
             | Method::PaneMarkUnread(_)
+            | Method::PaneSnooze(_)
+            | Method::PaneWake(_)
             | Method::PaneRename(_)
             | Method::PaneReportAgent(_)
             | Method::PaneReportAgentSession(_)

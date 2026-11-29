@@ -103,7 +103,7 @@ Raw socket method names use dot notation:
 | Workspace | `workspace.create`, `workspace.list`, `workspace.get`, `workspace.focus`, `workspace.rename`, `workspace.move`, `workspace.move_block`, `workspace.report_metadata`, `workspace.close` |
 | Worktree | `worktree.list`, `worktree.create`, `worktree.open`, `worktree.remove` |
 | Tab | `tab.create`, `tab.list`, `tab.get`, `tab.focus`, `tab.rename`, `tab.move`, `tab.close` |
-| Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.rename`, `pane.mark_unread`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.read`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.close`, `pane.wait_for_output` |
+| Pane | `pane.split`, `pane.swap`, `pane.move`, `pane.zoom`, `pane.layout`, `pane.process_info`, `pane.neighbor`, `pane.edges`, `pane.focus_direction`, `pane.resize`, `pane.list`, `pane.current`, `pane.get`, `pane.rename`, `pane.mark_unread`, `pane.snooze`, `pane.wake`, `pane.send_text`, `pane.send_keys`, `pane.send_input`, `pane.read`, `pane.report_agent`, `pane.report_agent_session`, `pane.report_metadata`, `pane.clear_agent_authority`, `pane.release_agent`, `pane.close`, `pane.wait_for_output` |
 | Popup | `popup.close` |
 | Layout | `layout.export`, `layout.apply`, `layout.set_split_ratio` |
 | Agent | `agent.list`, `agent.get`, `agent.read`, `agent.explain`, `agent.send_keys`, `agent.prompt`, `agent.wait`, `agent.rename`, `agent.focus`, `agent.start`, `agent.view.set`, `agent.view.clear` |
@@ -169,6 +169,17 @@ pane.
 viewed, because viewing would mark it read again. A pane is viewed when a
 focused client shows it, or, with no client attached, when it is the focused
 pane. It does not emit `pane.agent_status_changed`.
+
+`pane.snooze` parks one agent pane and marks it read. It fails with
+`pane_blocked` for an agent waiting for input and with `pane_not_agent` for a
+pane without an agent. Snoozing an already snoozed pane keeps its original
+time. `pane.wake` clears the snooze and succeeds when the pane is not snoozed.
+An agent that becomes blocked wakes its pane. The snooze also ends when the
+agent exits, when a new agent session starts in the pane, and when a restore
+does not resume the agent. `PaneInfo.snoozed_at` holds the
+Unix time in seconds when the pane was snoozed and is omitted otherwise.
+`agent_status` keeps reporting the agent's own state, so a pane that finished
+while snoozed reports `done`.
 
 `PaneInfo` includes `scroll` when terminal scroll metrics are available:
 

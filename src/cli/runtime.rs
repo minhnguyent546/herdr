@@ -106,6 +106,14 @@ pub(super) fn pane_mark_unread(target: PaneTarget) -> std::io::Result<i32> {
     print_method_response("cli:pane:mark-unread", Method::PaneMarkUnread(target))
 }
 
+pub(super) fn pane_snooze(target: PaneTarget) -> std::io::Result<i32> {
+    print_method_response("cli:pane:snooze", Method::PaneSnooze(target))
+}
+
+pub(super) fn pane_wake(target: PaneTarget) -> std::io::Result<i32> {
+    print_method_response("cli:pane:wake", Method::PaneWake(target))
+}
+
 pub(super) fn pane_input_set(params: PaneInputSetParams) -> std::io::Result<i32> {
     print_method_response("cli:pane:input:set", Method::PaneInputSet(params))
 }

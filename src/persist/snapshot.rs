@@ -111,6 +111,9 @@ pub struct PaneSnapshot {
     pub agent_resume: Option<PaneAgentResumeSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_argv: Option<Vec<String>>,
+    /// Unix time in seconds when the pane was snoozed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snoozed_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -388,6 +391,7 @@ fn capture_tab(
                 agent_session,
                 agent_resume,
                 launch_argv,
+                snoozed_at: tab.panes.get(id).and_then(|pane| pane.snoozed_at),
             },
         );
     }
@@ -707,6 +711,7 @@ mod tests {
                 agent_session: None,
                 agent_resume: None,
                 launch_argv: None,
+                snoozed_at: None,
             },
         );
         panes.insert(
@@ -719,6 +724,7 @@ mod tests {
                 agent_session: None,
                 agent_resume: None,
                 launch_argv: None,
+                snoozed_at: None,
             },
         );
 
@@ -934,6 +940,30 @@ mod tests {
         assert_eq!(snapshot.sidebar_width, None);
         assert_eq!(snapshot.sidebar_section_split, None);
         assert!(snapshot.collapsed_space_keys.is_empty());
+    }
+
+    #[test]
+    fn capture_contract_tracks_snoozed_panes_and_reads_older_snapshots() {
+        let mut state = state_with_workspaces(&["one"]);
+        let pane_id = state.workspaces[0].tabs[0].root_pane;
+        state.workspaces[0]
+            .pane_state_mut(pane_id)
+            .unwrap()
+            .snoozed_at = Some(42);
+
+        let snapshot = capture_from_state(&state);
+        let pane = &snapshot.workspaces[0].tabs[0].panes[&pane_id.raw()];
+        assert_eq!(pane.snoozed_at, Some(42));
+        let json = serde_json::to_value(pane).unwrap();
+        assert_eq!(json["snoozed_at"], 42);
+
+        let older: PaneSnapshot = serde_json::from_str(r#"{"cwd":"/tmp"}"#).unwrap();
+        assert_eq!(older.snoozed_at, None);
+        let awake = serde_json::to_value(&older).unwrap();
+        assert!(
+            awake.get("snoozed_at").is_none(),
+            "awake panes omit the field"
+        );
     }
 
     #[test]
@@ -1405,6 +1435,7 @@ mod tests {
                 agent_session: None,
                 agent_resume: None,
                 launch_argv: None,
+                snoozed_at: None,
             },
         );
         panes.insert(
@@ -1419,6 +1450,7 @@ mod tests {
                 agent_session: None,
                 agent_resume: None,
                 launch_argv: None,
+                snoozed_at: None,
             },
         );
 

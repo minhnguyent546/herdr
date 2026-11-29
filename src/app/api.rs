@@ -1188,6 +1188,12 @@ impl App {
             Method::PaneMarkUnread(target) => {
                 return self.handle_pane_mark_unread(request.id, target);
             }
+            Method::PaneSnooze(target) => {
+                return self.handle_pane_snooze(request.id, target);
+            }
+            Method::PaneWake(target) => {
+                return self.handle_pane_wake(request.id, target);
+            }
             Method::PaneRename(params) => return self.handle_pane_rename(request.id, params),
             Method::PaneRead(params) => return self.handle_pane_read(request.id, params),
             Method::PaneReportAgent(params) => {

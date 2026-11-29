@@ -52,7 +52,7 @@ pub(crate) use self::terminal::{
     TerminalSearchDirection, TerminalSearchWindow, TerminalTextPoint, TerminalWordMotion,
 };
 pub use self::{
-    state::PaneState,
+    state::{shows_snoozed, unix_now_secs, PaneState},
     terminal::{ScrollMetrics, TerminalCursorState},
 };
 

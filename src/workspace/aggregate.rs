@@ -13,6 +13,7 @@ pub struct PaneDetail {
     pub agent_kind_label: Option<String>,
     pub state: AgentState,
     pub seen: bool,
+    pub snoozed: bool,
     pub last_agent_state_change_seq: Option<u64>,
     pub tokens: HashMap<String, String>,
 }
@@ -39,6 +40,7 @@ impl Tab {
                     agent_kind_label,
                     state: terminal.state,
                     seen: pane.seen,
+                    snoozed: pane.is_snoozed(),
                     last_agent_state_change_seq: terminal.last_agent_state_change_seq,
                     tokens: terminal.metadata_tokens.values(),
                 })
@@ -68,7 +70,7 @@ impl Workspace {
             .filter_map(|pane| {
                 terminals
                     .get(&pane.attached_terminal_id)
-                    .map(|terminal| (terminal.state, pane.seen))
+                    .map(|terminal| (terminal.state, pane.attention_seen()))
             })
             .max_by_key(|(state, seen)| pane_attention_priority(*state, *seen))
             .unwrap_or((AgentState::Unknown, true))

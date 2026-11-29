@@ -53,6 +53,7 @@ use crate::server::client_accept::{
 use crate::server::client_shell::{
     render_pane_surface as render_client_shell_pane_surface,
     snapshot_with_completions as client_shell_snapshot,
+    snoozed_panes as client_shell_snoozed_panes,
 };
 use crate::server::client_transport::ServerEvent;
 use crate::server::clients::{
@@ -1978,6 +1979,7 @@ impl HeadlessServer {
                 } else {
                     self.server_config_diagnostic_without_keybindings.as_deref()
                 };
+                let seed_snoozed_at = client_shell_snoozed_panes(&self.app);
                 let (seed_snapshot, completion_projection) = client_shell_snapshot(
                     &self.app,
                     &self.client_shell_boot_id,
@@ -2023,6 +2025,7 @@ impl HeadlessServer {
                     &crate::protocol::endpoint::EndpointPaneAttention {
                         boot_id: seed_snapshot.boot_id.clone(),
                         revision: seed_snapshot.revision,
+                        snoozed_at: seed_snoozed_at.clone(),
                     },
                 ) {
                     Ok(message) => message,
@@ -2034,6 +2037,7 @@ impl HeadlessServer {
                 connection.shell_location = Some(location);
                 connection.shell_snapshot = Some(seed_snapshot);
                 connection.shell_agent_completions = Some(completion_projection);
+                connection.shell_snoozed_at = Some(seed_snoozed_at);
                 connection.shell_agent_view = agent_view;
                 self.clients.insert(client_id, connection);
                 if self.app.state.popup_pane.is_some() && self.popup_owner_tab_id.is_none() {

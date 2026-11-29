@@ -286,6 +286,7 @@ fn profile_snapshot_encoding(
                 &crate::protocol::endpoint::EndpointPaneAttention {
                     boot_id: snapshot.boot_id.clone(),
                     revision: snapshot.revision,
+                    snoozed_at: Default::default(),
                 },
             )
             .expect("benchmark pane attention should serialize");

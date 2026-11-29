@@ -20,6 +20,9 @@ pub(super) struct EndpointAgentPresentation {
     /// Unread panes reported by the server for the current snapshot. `None`
     /// means the server does not share read state, so this client derives it.
     server_unread: Option<HashSet<String>>,
+    /// Snoozed panes reported by the server for the current snapshot, with the
+    /// Unix time each was snoozed.
+    snoozed_at: std::collections::BTreeMap<String, u64>,
 }
 
 impl EndpointAgentPresentation {
@@ -113,6 +116,12 @@ impl EndpointAgentPresentation {
                         && attention.boot_id == snapshot.boot_id
                         && attention.revision == snapshot.revision
                 });
+        self.snoozed_at = self
+            .pending_attention
+            .as_ref()
+            .filter(|_| server_attention)
+            .map(|(_, attention)| attention.snoozed_at.clone())
+            .unwrap_or_default();
         self.server_unread = server_attention.then(|| {
             snapshot
                 .agents
@@ -208,6 +217,10 @@ impl EndpointAgentPresentation {
             project_aggregate_status(snapshot);
         }
         changed
+    }
+
+    pub(super) fn snoozed(&self) -> &std::collections::BTreeMap<String, u64> {
+        &self.snoozed_at
     }
 
     pub(super) fn seen(&self, agent: &ClientShellAgent) -> bool {
@@ -527,6 +540,7 @@ mod tests {
         crate::protocol::endpoint::EndpointPaneAttention {
             boot_id: boot.into(),
             revision,
+            snoozed_at: Default::default(),
         }
     }
 
@@ -627,6 +641,39 @@ mod tests {
                 snapshot.agents[0].agent_status,
                 AgentStatus::Idle,
                 "local baseline applies for {boot} rev {revision} gen {generation:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn snoozed_panes_come_only_from_the_matching_attention() {
+        let snoozed_attention = |boot: &str, revision| {
+            let mut attention = attention(boot, revision);
+            attention.snoozed_at.insert("pane-1".into(), 7);
+            attention
+        };
+        let mut presentation = EndpointAgentPresentation::default();
+        let mut current = snapshot(AgentStatus::Idle, 4, 1);
+        presentation.receive_pane_attention(Some(1), snoozed_attention(&current.boot_id, 1));
+        presentation.project_snapshot_for_generation(&mut current, Some(1));
+        assert_eq!(presentation.snoozed().get("pane-1"), Some(&7));
+
+        let mut without_companion = snapshot(AgentStatus::Idle, 4, 2);
+        presentation.project_snapshot_for_generation(&mut without_companion, Some(1));
+        assert!(presentation.snoozed().is_empty());
+
+        for (boot, revision, generation) in [
+            ("old-boot", 1, Some(1)),
+            ("endpoint-boot", 2, Some(1)),
+            ("endpoint-boot", 1, Some(0)),
+        ] {
+            let mut presentation = EndpointAgentPresentation::default();
+            presentation.receive_pane_attention(generation, snoozed_attention(boot, revision));
+            let mut snapshot = snapshot(AgentStatus::Idle, 4, 1);
+            presentation.project_snapshot_for_generation(&mut snapshot, Some(1));
+            assert!(
+                presentation.snoozed().is_empty(),
+                "ignored for {boot} rev {revision} gen {generation:?}"
             );
         }
     }

@@ -48,6 +48,20 @@ pub(super) struct AggregateAgentRow<'a> {
     pub(super) recency: u64,
 }
 
+impl AggregateAgentRow<'_> {
+    pub(super) fn snoozed_at(&self) -> Option<u64> {
+        self.endpoint
+            .agent_presentation
+            .snoozed()
+            .get(&self.agent.pane_id)
+            .copied()
+    }
+
+    fn snoozed(&self) -> bool {
+        self.snoozed_at().is_some()
+    }
+}
+
 pub(super) struct AggregateAgentTarget {
     pub(super) endpoint_id: ClientEndpointId,
     pub(super) pane_id: String,
@@ -132,24 +146,28 @@ pub(super) fn aggregate_agent_rows<'a>(
 
     let mut rows = cached_endpoint_snapshots(endpoints)
         .flat_map(|endpoint| {
-            super::agent_sidebar::ordered_agent_pane_ids(endpoint.snapshot, sort)
-                .into_iter()
-                .filter_map(move |pane_id| {
-                    let agent = endpoint
-                        .snapshot
-                        .agents
-                        .iter()
-                        .find(|agent| agent.pane_id == pane_id)?;
-                    Some(AggregateAgentRow {
-                        recency: endpoint
-                            .agent_recency
-                            .get(&pane_id)
-                            .copied()
-                            .unwrap_or_default(),
-                        endpoint,
-                        agent,
-                    })
+            super::agent_sidebar::ordered_agent_pane_ids(
+                endpoint.snapshot,
+                sort,
+                endpoint.agent_presentation.snoozed(),
+            )
+            .into_iter()
+            .filter_map(move |pane_id| {
+                let agent = endpoint
+                    .snapshot
+                    .agents
+                    .iter()
+                    .find(|agent| agent.pane_id == pane_id)?;
+                Some(AggregateAgentRow {
+                    recency: endpoint
+                        .agent_recency
+                        .get(&pane_id)
+                        .copied()
+                        .unwrap_or_default(),
+                    endpoint,
+                    agent,
                 })
+            })
         })
         .collect::<Vec<_>>();
     sort_aggregate_rows(&mut rows, sort);
@@ -164,7 +182,7 @@ fn sort_aggregate_rows(
         rows.sort_by_key(|row| {
             (
                 row.endpoint.stale(),
-                std::cmp::Reverse(status_priority(row.agent.agent_status)),
+                std::cmp::Reverse(agent_attention_rank(row.agent.agent_status, row.snoozed())),
                 std::cmp::Reverse(row.recency),
             )
         });
@@ -176,6 +194,7 @@ struct ClientAgentViewEntry<'a> {
     snapshot: &'a ClientShellSnapshot,
     agent: &'a ClientShellAgent,
     seen: bool,
+    snoozed: bool,
 }
 
 impl<'a> ClientAgentViewEntry<'a> {
@@ -185,6 +204,7 @@ impl<'a> ClientAgentViewEntry<'a> {
             snapshot: row.endpoint.snapshot,
             agent: row.agent,
             seen: row.endpoint.agent_presentation.seen(row.agent),
+            snoozed: row.snoozed(),
         }
     }
 }
@@ -256,7 +276,7 @@ impl crate::agent_view_eval::AgentViewEntry for ClientAgentViewEntry<'_> {
     }
 
     fn attention(&self) -> u64 {
-        u64::from(status_priority(self.agent.agent_status))
+        u64::from(agent_attention_rank(self.agent.agent_status, self.snoozed))
     }
 }
 
@@ -409,6 +429,14 @@ pub(super) fn navigator_rows(
                                 ),
                                 agent: agent_kind.map(str::to_owned),
                                 status: Some(status),
+                                snoozed: agent_kind.is_some()
+                                    && super::shows_snoozed_status(
+                                        status,
+                                        endpoint
+                                            .agent_presentation
+                                            .snoozed()
+                                            .contains_key(&pane.pane_id),
+                                    ),
                                 stale,
                                 current: endpoint.endpoint_id == *active_endpoint_id
                                     && snapshot.focused_pane_id.as_deref() == Some(&pane.pane_id),
@@ -431,6 +459,7 @@ pub(super) fn navigator_rows(
                         detail: workspace.new_workspace_cwd.clone(),
                         agent: None,
                         status: None,
+                        snoozed: false,
                         stale,
                         current: false,
                         target: ClientNavigatorTarget::Workspace {
@@ -451,6 +480,7 @@ pub(super) fn navigator_rows(
                     detail: String::new(),
                     agent: None,
                     status: None,
+                    snoozed: false,
                     stale,
                     current: false,
                     target: ClientNavigatorTarget::Machine {

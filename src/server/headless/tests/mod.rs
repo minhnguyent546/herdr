@@ -19,6 +19,17 @@ fn client_shell_projection(
     Box<protocol::ClientShellSnapshot>,
     protocol::endpoint::EndpointAgentCompletions,
 ) {
+    let (snapshot, completions, _) = client_shell_projection_with_attention(receiver);
+    (snapshot, completions)
+}
+
+fn client_shell_projection_with_attention(
+    receiver: &std::sync::mpsc::Receiver<Vec<u8>>,
+) -> (
+    Box<protocol::ClientShellSnapshot>,
+    protocol::endpoint::EndpointAgentCompletions,
+    protocol::endpoint::EndpointPaneAttention,
+) {
     let read_control = |expected| {
         let ServerMessage::EndpointControl { kind, data } = read_server_message(
             receiver
@@ -40,7 +51,7 @@ fn client_shell_projection(
     assert_eq!(completions.revision, snapshot.revision);
     assert_eq!(attention.boot_id, snapshot.boot_id);
     assert_eq!(attention.revision, snapshot.revision);
-    (snapshot, completions)
+    (snapshot, completions, attention)
 }
 
 fn client_shell_snapshot(
@@ -810,6 +821,58 @@ async fn completion_guard_endpoint_pairs_runtime_completions_with_snapshots() {
             expected
         );
     }
+}
+
+#[tokio::test]
+async fn snoozing_alone_resends_the_shell_projection() {
+    let mut server = test_headless_server();
+    let workspace = crate::workspace::Workspace::test_new("snooze");
+    let pane_id = workspace.tabs[0].root_pane;
+    server.app.state.workspaces = vec![workspace];
+    server.app.state.ensure_test_terminals();
+    server.app.state.active = Some(0);
+    server.app.state.workspaces[0]
+        .pane_state_mut(pane_id)
+        .unwrap()
+        .seen = true;
+    let public_pane_id = server.app.public_pane_id(0, pane_id).unwrap();
+    let (writer, control_rx, _render_rx) = test_client_writer();
+    server.handle_server_event(ServerEvent::ClientShellConnected {
+        client_id: 79,
+        surface_cols: 80,
+        surface_rows: 24,
+        cell_width_px: 0,
+        cell_height_px: 0,
+        pixel_mouse: false,
+        direct_graphics: false,
+        endpoint_keybindings: false,
+        mouse_capture: false,
+        surface_active: false,
+        surface_reuse: false,
+        surface_delta: false,
+        surface_scroll: false,
+        writer,
+    });
+    let (_, _, initial) = client_shell_projection_with_attention(&control_rx);
+    assert!(initial.snoozed_at.is_empty());
+
+    assert!(server.app.state.snooze_pane_at(0, pane_id, 100));
+    server.render_and_stream();
+    let (_, _, snoozed) = client_shell_projection_with_attention(&control_rx);
+    assert_eq!(
+        snoozed.snoozed_at,
+        std::collections::BTreeMap::from([(public_pane_id, 100)])
+    );
+    server.render_and_stream();
+    assert!(
+        control_rx.try_recv().is_err(),
+        "an unchanged snooze is not resent"
+    );
+
+    assert!(server.app.state.wake_pane(0, pane_id));
+    server.render_and_stream();
+    let (_, _, woken) = client_shell_projection_with_attention(&control_rx);
+    assert!(woken.snoozed_at.is_empty());
 }
 
 #[tokio::test]

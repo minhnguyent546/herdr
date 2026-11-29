@@ -478,6 +478,10 @@ pub struct PaneInfo {
     pub tokens: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_session: Option<AgentSessionInfo>,
+    /// Unix seconds when the user snoozed this pane, if snoozed. `agent_status`
+    /// keeps reporting the agent's own state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snoozed_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scroll: Option<PaneScrollInfo>,
     pub revision: u64,

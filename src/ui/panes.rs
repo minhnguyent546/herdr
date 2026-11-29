@@ -44,6 +44,26 @@ pub(crate) fn unread_marker(
     (glyph, Style::default().fg(palette.teal))
 }
 
+/// Border mark for a snoozed pane at rest, matching the client sidebar's
+/// snoozed glyph.
+pub(crate) fn snoozed_marker(palette: &Palette) -> (&'static str, Style) {
+    ("◌", Style::default().fg(palette.mauve))
+}
+
+/// The marker a pane's top border starts with, if any. Snoozed wins over Done
+/// so a pane that finished while parked stays parked; live work shows neither.
+fn pane_border_marker(
+    app: &AppState,
+    pane: &crate::pane::PaneState,
+    state: crate::detect::AgentState,
+) -> Option<(&'static str, Style)> {
+    if crate::pane::shows_snoozed(state, pane.is_snoozed()) {
+        return Some(snoozed_marker(&app.palette));
+    }
+    (crate::app::pane_agent_status(state, pane.seen) == crate::api::schema::AgentStatus::Done)
+        .then(|| unread_marker(app.status_indicators, &app.palette))
+}
+
 // Full view computation reaches this helper for active and background panes.
 // Keep terminal queries narrow, allocation-free, and short under the core lock.
 fn terminal_inner_rect(rt: &TerminalRuntime, pane_inner: Rect, pane_scrollbars: bool) -> Rect {
@@ -761,15 +781,14 @@ fn render_pane_border_titles(
         }) else {
             continue;
         };
-        let unread = crate::app::pane_agent_status(terminal.state, pane.seen)
-            == crate::api::schema::AgentStatus::Done;
+        let marker = pane_border_marker(app, pane, terminal.state);
         // The marker takes its column from the label budget, so the label
         // never runs over the top-right corner.
-        let title_width = info.rect.width.saturating_sub(u16::from(unread));
+        let title_width = info.rect.width.saturating_sub(u16::from(marker.is_some()));
         let title = terminal
             .border_label(app.show_agent_labels_on_pane_borders)
             .and_then(|label| pane_border_title(&label, title_width, info.is_focused));
-        if !unread && title.is_none() {
+        if marker.is_none() && title.is_none() {
             continue;
         }
         let y = info.rect.y;
@@ -796,8 +815,7 @@ fn render_pane_border_titles(
             style = style.add_modifier(Modifier::BOLD);
         }
         let mut x = start_x;
-        if unread {
-            let (glyph, marker_style) = unread_marker(app.status_indicators, &app.palette);
+        if let Some((glyph, marker_style)) = marker {
             buf.set_stringn(x, y, glyph, 1, marker_style);
             x = x.saturating_add(1);
             if title.is_none() && x < end_x {
@@ -1155,6 +1173,30 @@ mod tests {
         let (row, _) = top_border(&app, &ws);
 
         assert!(row.starts_with("┌✓ ─"), "{row}");
+    }
+
+    #[test]
+    fn pane_border_marks_a_snoozed_pane_even_when_it_finished_unread() {
+        let (app, mut ws, pane_id) =
+            border_marker_fixture(20, crate::detect::AgentState::Idle, Some("claude"));
+        set_seen(&mut ws, pane_id, false);
+        ws.tabs[0].panes.get_mut(&pane_id).unwrap().snoozed_at = Some(1);
+
+        let (row, buffer) = top_border(&app, &ws);
+
+        assert!(row.starts_with("┌◌ claude ─"), "{row}");
+        assert_eq!(buffer[(1, 0)].fg, app.palette.mauve);
+    }
+
+    #[test]
+    fn pane_border_drops_the_snoozed_mark_while_the_agent_works() {
+        let (app, mut ws, pane_id) =
+            border_marker_fixture(20, crate::detect::AgentState::Working, Some("claude"));
+        ws.tabs[0].panes.get_mut(&pane_id).unwrap().snoozed_at = Some(1);
+
+        let (row, _) = top_border(&app, &ws);
+
+        assert!(row.starts_with("┌ claude ─"), "{row}");
     }
 
     #[test]

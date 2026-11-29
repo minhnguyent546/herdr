@@ -196,6 +196,42 @@ fn status_icon(
     }
 }
 
+const SNOOZED_ICON: &str = "◌";
+
+static NO_SNOOZED_PANES: std::collections::BTreeMap<String, u64> =
+    std::collections::BTreeMap::new();
+
+/// Whether an agent shows as snoozed. Live work and requests for input show
+/// through a snooze.
+fn shows_snoozed_status(status: crate::api::schema::AgentStatus, snoozed: bool) -> bool {
+    use crate::api::schema::AgentStatus;
+    snoozed
+        && matches!(
+            status,
+            AgentStatus::Idle | AgentStatus::Done | AgentStatus::Unknown
+        )
+}
+
+/// Sort rank by attention; a snoozed agent at rest sinks below all others.
+fn agent_attention_rank(status: crate::api::schema::AgentStatus, snoozed: bool) -> u8 {
+    if shows_snoozed_status(status, snoozed) {
+        0
+    } else {
+        status_priority(status) + 1
+    }
+}
+
+/// "snoozed", plus the age in whole hours or days once it reaches an hour.
+fn snoozed_label(snoozed_at: u64, now: u64) -> String {
+    const HOUR: u64 = 3_600;
+    const DAY: u64 = 24 * HOUR;
+    match now.saturating_sub(snoozed_at) {
+        age if age >= DAY => format!("snoozed {}d", age / DAY),
+        age if age >= HOUR => format!("snoozed {}h", age / HOUR),
+        _ => "snoozed".to_owned(),
+    }
+}
+
 fn status_dot(status: crate::api::schema::AgentStatus) -> &'static str {
     status_icon(status, crate::config::StatusIndicatorStyle::Dots)
 }

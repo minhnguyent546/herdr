@@ -33,8 +33,10 @@ const CLIENT_SHELL_METHODS: &[&str] = &[
     "pane.resize",
     "pane.scroll",
     "pane.selection.read",
+    "pane.snooze",
     "pane.split",
     "pane.swap",
+    "pane.wake",
     "pane.zoom",
     "product_announcement.dismiss",
     "release_notes.dismiss",
@@ -301,6 +303,14 @@ mod tests {
         assert_eq!(
             actual.remove("pane.mark_unread").as_deref(),
             Some("a315674137bc4cfa8228c8a90798f02fff88823e282de328ef6578f32dc29751")
+        );
+        assert_eq!(
+            actual.remove("pane.snooze").as_deref(),
+            Some("76cf6b3199e2b5b16cddada61b8298904d785c1f1117c3aa2cb9c1c8417350d6")
+        );
+        assert_eq!(
+            actual.remove("pane.wake").as_deref(),
+            Some("ed4d6cedee2e766aa011c814eb5d051a5e6166ac68c6b38cf8584498776c8c85")
         );
 
         assert_eq!(

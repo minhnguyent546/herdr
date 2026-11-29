@@ -629,6 +629,7 @@ impl HeadlessServer {
                     .get(&client_id)
                     .and_then(|client| client.shell_location.clone());
                 let agent_view = self.app.state.agent_view_override.clone();
+                let snoozed_at = crate::server::client_shell::snoozed_panes(&self.app);
                 let Some(client) = self.clients.get_mut(&client_id) else {
                     continue;
                 };
@@ -647,6 +648,7 @@ impl HeadlessServer {
                 candidate.revision = client.shell_projection_revision;
                 if client.shell_snapshot.as_ref() != Some(&candidate)
                     || client.shell_agent_completions.as_ref() != Some(&completions)
+                    || client.shell_snoozed_at.as_ref() != Some(&snoozed_at)
                     || client.shell_agent_view != agent_view
                 {
                     client.shell_projection_revision =
@@ -670,6 +672,7 @@ impl HeadlessServer {
                         &crate::protocol::endpoint::EndpointPaneAttention {
                             boot_id: candidate.boot_id.clone(),
                             revision: candidate.revision,
+                            snoozed_at: snoozed_at.clone(),
                         },
                     )
                     .map_err(std::io::Error::other)
@@ -744,6 +747,7 @@ impl HeadlessServer {
                     }
                     client.shell_snapshot = Some(candidate);
                     client.shell_agent_completions = Some(completions);
+                    client.shell_snoozed_at = Some(snoozed_at);
                     client.shell_agent_view = agent_view;
                 }
                 shell_projection_revision = client.shell_projection_revision;

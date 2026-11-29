@@ -713,6 +713,7 @@ mod tests {
             tokens: HashMap::new(),
             agent_session: None,
             scroll,
+            snoozed_at: None,
             revision: 0,
         }
     }

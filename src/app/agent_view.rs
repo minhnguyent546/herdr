@@ -73,10 +73,7 @@ pub(crate) fn apply_agent_view(app: &AppState, entries: &mut Vec<AgentPanelEntry
     ) {
         entries.sort_by_key(|entry| {
             (
-                std::cmp::Reverse(super::api_helpers::tab_attention_priority(
-                    entry.state,
-                    entry.seen,
-                )),
+                std::cmp::Reverse(entry_attention_priority(entry)),
                 std::cmp::Reverse(entry.last_agent_state_change_seq),
             )
         });
@@ -113,7 +110,7 @@ impl AgentViewEntry for AppAgentViewEntry<'_> {
     }
 
     fn status(&self) -> &'static str {
-        status_name(self.entry.state, self.entry.seen)
+        entry_status_name(self.entry)
     }
 
     fn workspace_id(&self) -> Option<Cow<'_, str>> {
@@ -168,10 +165,7 @@ impl AgentViewEntry for AppAgentViewEntry<'_> {
     }
 
     fn attention(&self) -> u64 {
-        u64::from(super::api_helpers::tab_attention_priority(
-            self.entry.state,
-            self.entry.seen,
-        ))
+        u64::from(entry_attention_priority(self.entry))
     }
 }
 
@@ -322,6 +316,21 @@ fn validate_token(token: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Snoozed panes at rest rank below everything else so they sink in attention
+/// order.
+fn entry_attention_priority(entry: &AgentPanelEntry) -> u8 {
+    if crate::pane::shows_snoozed(entry.state, entry.snoozed) {
+        0
+    } else {
+        super::api_helpers::tab_attention_priority(entry.state, entry.seen)
+    }
+}
+
+/// A pane that finished while snoozed matches "idle", not "done".
+fn entry_status_name(entry: &AgentPanelEntry) -> &'static str {
+    status_name(entry.state, entry.seen || entry.snoozed)
+}
+
 fn status_name(state: crate::detect::AgentState, seen: bool) -> &'static str {
     match (state, seen) {
         (crate::detect::AgentState::Idle, false) => "done",
@@ -448,6 +457,41 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].ws_idx, 1);
         assert_eq!(entries[1].ws_idx, 0);
+    }
+
+    #[test]
+    fn snoozed_finished_agent_sorts_last_and_matches_idle() {
+        let mut state = state_with_agents();
+        state.agent_panel_sort = crate::app::state::AgentPanelSort::Priority;
+        let pane_id = state.workspaces[0].tabs[0].root_pane;
+        state.workspaces[0].pane_state_mut(pane_id).unwrap().seen = false;
+        let order = |state: &AppState| {
+            projected_entries(state)
+                .iter()
+                .map(|entry| entry.ws_idx)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(order(&state), [0, 1], "done ranks above working");
+
+        state.workspaces[0]
+            .pane_state_mut(pane_id)
+            .unwrap()
+            .snoozed_at = Some(1);
+        assert_eq!(order(&state), [1, 0], "snoozed sinks below working");
+
+        let status_view = |status: &str| AgentViewSetParams {
+            source: "example.views".to_string(),
+            label: None,
+            filter: Some(AgentViewFilter::Eq {
+                field: AgentViewField::Builtin(AgentViewBuiltinField::Status),
+                value: AgentViewValue::String(status.to_string()),
+            }),
+            sort: Vec::new(),
+        };
+        state.agent_view_override = Some(status_view("done"));
+        assert!(projected_entries(&state).is_empty());
+        state.agent_view_override = Some(status_view("idle"));
+        assert_eq!(order(&state), [0]);
     }
 
     #[test]

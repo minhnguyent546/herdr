@@ -14,6 +14,21 @@ pub(super) fn snapshot(
     snapshot_with_completions(app, boot_id, revision, config_diagnostic, location).0
 }
 
+/// Public ids of snoozed panes with the Unix time each was snoozed.
+pub(super) fn snoozed_panes(app: &app::App) -> std::collections::BTreeMap<String, u64> {
+    let mut snoozed = std::collections::BTreeMap::new();
+    for (ws_idx, workspace) in app.state.workspaces.iter().enumerate() {
+        for (pane_id, pane) in workspace.tabs.iter().flat_map(|tab| tab.panes.iter()) {
+            if let Some(snoozed_at) = pane.snoozed_at {
+                if let Some(public_id) = app.public_pane_id(ws_idx, *pane_id) {
+                    snoozed.insert(public_id, snoozed_at);
+                }
+            }
+        }
+    }
+    snoozed
+}
+
 pub(super) fn snapshot_with_completions(
     app: &app::App,
     boot_id: &str,
@@ -25,6 +40,7 @@ pub(super) fn snapshot_with_completions(
     protocol::endpoint::EndpointAgentCompletions,
 ) {
     let snapshot = app.session_metadata_snapshot();
+    let snoozed = snoozed_panes(app);
     let completions = protocol::endpoint::EndpointAgentCompletions {
         boot_id: boot_id.to_owned(),
         revision,
@@ -153,6 +169,15 @@ pub(super) fn snapshot_with_completions(
         .into_iter()
         .map(|agent| {
             let pane_id = agent.pane_id;
+            // A pane that finished while snoozed stays read until it is woken, so
+            // clients without snooze support show it as idle.
+            let agent_status = if agent.agent_status == crate::api::schema::AgentStatus::Done
+                && snoozed.contains_key(&pane_id)
+            {
+                crate::api::schema::AgentStatus::Idle
+            } else {
+                agent.agent_status
+            };
             let focused = focused_pane_id.as_deref() == Some(pane_id.as_str());
             let mut state_labels = agent.state_labels.into_iter().collect::<Vec<_>>();
             state_labels.sort_by(|left, right| left.0.cmp(&right.0));
@@ -168,7 +193,7 @@ pub(super) fn snapshot_with_completions(
                 title: agent.title,
                 terminal_title: agent.terminal_title,
                 terminal_title_stripped: agent.terminal_title_stripped,
-                agent_status: agent.agent_status,
+                agent_status,
                 state_change_seq: agent.state_change_seq,
                 state_labels,
                 tokens,
@@ -628,6 +653,82 @@ fn split_hit_rect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_snapshot_shows_a_snoozed_finished_agent_as_idle() {
+        use crate::api::schema::AgentStatus;
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = crate::app::App::new(
+            &crate::config::Config::default(),
+            crate::app::AppPolicy::TEST,
+            None,
+            api_rx,
+            crate::api::EventHub::default(),
+        );
+        let mut workspace = crate::workspace::Workspace::test_new("one");
+        workspace.test_add_tab(None);
+        app.state.workspaces = vec![workspace];
+        app.state.active = Some(0);
+        app.state.ensure_test_terminals();
+        for terminal in app.state.terminals.values_mut() {
+            terminal.set_detected_state(
+                Some(crate::detect::Agent::Pi),
+                crate::detect::AgentState::Idle,
+            );
+        }
+        let pane_ids = app.state.workspaces[0]
+            .tabs
+            .iter()
+            .map(|tab| tab.root_pane)
+            .collect::<Vec<_>>();
+        for pane_id in &pane_ids {
+            app.state.workspaces[0]
+                .pane_state_mut(*pane_id)
+                .unwrap()
+                .seen = false;
+        }
+        app.state.workspaces[0]
+            .pane_state_mut(pane_ids[0])
+            .unwrap()
+            .snoozed_at = Some(100);
+        let snoozed_id = app.public_pane_id(0, pane_ids[0]).unwrap();
+        let awake_id = app.public_pane_id(0, pane_ids[1]).unwrap();
+
+        assert_eq!(
+            snoozed_panes(&app),
+            std::collections::BTreeMap::from([(snoozed_id.clone(), 100)])
+        );
+        let (shell, _) = snapshot_with_completions(&app, "boot", 1, None, None);
+        let status = |pane_id: &str| {
+            shell
+                .agents
+                .iter()
+                .find(|agent| agent.pane_id == pane_id)
+                .map(|agent| agent.agent_status)
+        };
+        assert_eq!(status(&snoozed_id), Some(AgentStatus::Idle));
+        assert_eq!(status(&awake_id), Some(AgentStatus::Done));
+        let tab_statuses = shell
+            .tabs
+            .iter()
+            .map(|tab| tab.agent_status)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            tab_statuses,
+            [AgentStatus::Idle, AgentStatus::Done],
+            "a snoozed pane does not raise its tab to done"
+        );
+
+        // The JSON API keeps reporting the agent's own status.
+        let metadata = app.session_metadata_snapshot();
+        let pane = metadata
+            .panes
+            .iter()
+            .find(|pane| pane.pane_id == snoozed_id)
+            .unwrap();
+        assert_eq!(pane.agent_status, AgentStatus::Done);
+        assert_eq!(pane.snoozed_at, Some(100));
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn snapshot_metadata_skips_scroll_reads_and_preserves_public_session_data() {

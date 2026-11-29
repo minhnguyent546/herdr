@@ -147,6 +147,11 @@ fn agent_rows(
                             &agent.pane_id,
                             config,
                             Some(&endpoint.label),
+                            endpoint
+                                .agent_presentation
+                                .snoozed()
+                                .get(&agent.pane_id)
+                                .copied(),
                         )
                     })
                     .map(|agent| ((endpoint.endpoint_id.clone(), agent.pane_id.clone()), agent))

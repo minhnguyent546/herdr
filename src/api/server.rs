@@ -677,6 +677,8 @@ pub(crate) fn api_method_name(method: &Method) -> &'static str {
         Method::PaneLinkActivate(_) => "pane.link.activate",
         Method::PaneLinkResolve(_) => "pane.link.resolve",
         Method::PaneMarkUnread(_) => "pane.mark_unread",
+        Method::PaneSnooze(_) => "pane.snooze",
+        Method::PaneWake(_) => "pane.wake",
         Method::PaneRename(_) => "pane.rename",
         Method::PaneSendText(_) => "pane.send_text",
         Method::PaneSendKeys(_) => "pane.send_keys",
@@ -1259,6 +1261,7 @@ mod tests {
             tokens: HashMap::new(),
             agent_session: None,
             scroll: None,
+            snoozed_at: None,
             revision: 0,
         }
     }

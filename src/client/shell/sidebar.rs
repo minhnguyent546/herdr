@@ -49,6 +49,7 @@ pub(crate) fn render_collapsed_sidebar(
     area: Rect,
     snapshot: &ClientShellSnapshot,
     config: &ClientShellConfig,
+    snoozed: &std::collections::BTreeMap<String, u64>,
     selected_workspace_id: Option<&str>,
     hits: &mut ShellHitMap,
 ) {
@@ -127,10 +128,11 @@ pub(crate) fn render_collapsed_sidebar(
         detail_area.width,
         detail_area.height.saturating_sub(1),
     );
-    for (index, pane_id) in super::ordered_agent_pane_ids(snapshot, config.agent_panel_sort)
-        .into_iter()
-        .take(detail_content.height as usize)
-        .enumerate()
+    for (index, pane_id) in
+        super::ordered_agent_pane_ids(snapshot, config.agent_panel_sort, snoozed)
+            .into_iter()
+            .take(detail_content.height as usize)
+            .enumerate()
     {
         let Some(agent) = snapshot
             .agents
@@ -145,6 +147,15 @@ pub(crate) fn render_collapsed_sidebar(
             detail_content.width,
             1,
         );
+        let (glyph, color) =
+            if shows_snoozed_status(agent.agent_status, snoozed.contains_key(&agent.pane_id)) {
+                (SNOOZED_ICON, palette.mauve)
+            } else {
+                (
+                    status_icon(agent.agent_status, config.status_indicators),
+                    status_color(agent.agent_status, palette),
+                )
+            };
         if agent.focused {
             buffer.set_style(rect, Style::default().bg(palette.active_row_bg));
         }
@@ -165,8 +176,8 @@ pub(crate) fn render_collapsed_sidebar(
             rect.x.saturating_add(2),
             rect.y,
             rect.width.saturating_sub(2),
-            status_icon(agent.agent_status, config.status_indicators),
-            Style::default().fg(status_color(agent.agent_status, palette)),
+            glyph,
+            Style::default().fg(color),
         );
         hits.agents.push((rect, pane_id));
     }
@@ -435,6 +446,7 @@ pub(crate) fn render_sidebar(
         detail_area,
         snapshot,
         config,
+        super::endpoints::active_snoozed_panes(state.endpoints, state.active_endpoint_id),
         state.agent_scroll,
         hits,
     );

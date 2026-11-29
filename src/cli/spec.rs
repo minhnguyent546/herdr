@@ -541,6 +541,16 @@ fn pane_command() -> Command {
                 .arg(required("pane_id", "PANE_ID")),
         )
         .subcommand(
+            Command::new("snooze")
+                .about("Snooze an agent pane")
+                .arg(required("pane_id", "PANE_ID")),
+        )
+        .subcommand(
+            Command::new("wake")
+                .about("Wake a snoozed pane")
+                .arg(required("pane_id", "PANE_ID")),
+        )
+        .subcommand(
             Command::new("input")
                 .about("Set pane input routing")
                 .arg(Arg::new("pane_id").value_name("PANE_ID"))
@@ -1302,7 +1312,7 @@ mod tests {
         assert!(pane
             .get_subcommands()
             .any(|subcommand| subcommand.get_name() == "wait-output"));
-        for name in ["mark-unread"] {
+        for name in ["mark-unread", "snooze", "wake"] {
             let read_state = command_path(&cmd, &["pane", name]);
             assert!(
                 read_state

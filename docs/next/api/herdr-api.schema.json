@@ -829,6 +829,15 @@
                 }
               ]
             },
+            "snoozed_at": {
+              "description": "Unix seconds when the user snoozed this pane, if snoozed. `agent_status`\nkeeps reporting the agent's own state.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "state_labels": {
               "additionalProperties": {
                 "type": "string"
@@ -5868,6 +5877,38 @@
         {
           "properties": {
             "method": {
+              "const": "pane.snooze",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneTarget"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "pane.wake",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneTarget"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
               "const": "pane.rename",
               "type": "string"
             },
@@ -7951,6 +7992,15 @@
                 {
                   "type": "null"
                 }
+              ]
+            },
+            "snoozed_at": {
+              "description": "Unix seconds when the user snoozed this pane, if snoozed. `agent_status`\nkeeps reporting the agent's own state.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
               ]
             },
             "state_labels": {

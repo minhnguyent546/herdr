@@ -94,6 +94,7 @@ mod tests {
         let attention = crate::protocol::endpoint::EndpointPaneAttention {
             boot_id: "boot".into(),
             revision: 4,
+            snoozed_at: [("w1:p2".into(), 1_700_000_000)].into_iter().collect(),
         };
         let crate::protocol::ServerMessage::EndpointControl { kind, data } =
             crate::protocol::endpoint::pane_attention_message(&attention).unwrap()
@@ -107,6 +108,12 @@ mod tests {
             panic!("expected pane attention");
         };
         assert_eq!(decoded, attention);
+        let EndpointControlMessage::PaneAttention(older) =
+            decode_endpoint_control(&kind, r#"{"boot_id":"boot","revision":4}"#).unwrap()
+        else {
+            panic!("expected pane attention without snoozed panes");
+        };
+        assert!(older.snoozed_at.is_empty());
         assert!(matches!(
             decode_endpoint_control(&kind, "invalid").unwrap(),
             EndpointControlMessage::Ignored

@@ -761,3 +761,16 @@ pub(super) fn local_endpoint() -> ClientShellEndpoint {
         methods: None,
     }
 }
+
+/// Snoozed panes the active endpoint reported for its current snapshot.
+pub(super) fn active_snoozed_panes<'a>(
+    endpoints: &'a [ClientShellEndpoint],
+    active_endpoint_id: &ClientEndpointId,
+) -> &'a std::collections::BTreeMap<String, u64> {
+    endpoints
+        .iter()
+        .find(|endpoint| endpoint.endpoint_id == *active_endpoint_id)
+        .map_or(&super::NO_SNOOZED_PANES, |endpoint| {
+            endpoint.agent_presentation.snoozed()
+        })
+}

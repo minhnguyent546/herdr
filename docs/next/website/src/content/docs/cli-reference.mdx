@@ -217,6 +217,8 @@ herdr pane resize --direction left|right|up|down [--amount FLOAT] [--pane ID|--c
 herdr pane zoom [<pane_id>|--pane ID|--current] [--toggle|--on|--off]
 herdr pane rename <pane_id> <label>|--clear
 herdr pane mark-unread <pane_id>
+herdr pane snooze <pane_id>
+herdr pane wake <pane_id>
 herdr pane input [<pane_id>|--pane ID|--current] --right-click herdr|pane
 herdr pane split [<pane_id>|--pane ID|--current] --direction right|down [--ratio FLOAT] [--cwd PATH] [--env KEY=VALUE] [--right-click herdr|pane] [--focus] [--no-focus]
 herdr pane swap --direction left|right|up|down [--pane ID|--current]
@@ -243,6 +245,18 @@ Right-clicking the pane frame still opens Herdr's menu. `pane split
 pane is being viewed: a focused client shows it, or, with no client attached,
 it is the focused pane. In the TUI, right-click an agent in the sidebar and
 choose **Mark as unread**.
+
+`pane snooze` parks an agent pane you plan to come back to. A snoozed pane
+counts as read: it shows a mauve `◌` in the sidebar and on its border, sorts
+below other agents, and does not raise its tab or workspace to done. When the
+sidebar rows show state text, it reads `snoozed`, then its age in hours or
+days. The agent's own work still shows while it runs. Snoozing a blocked agent
+fails, and an agent that becomes blocked wakes its pane. `pane wake` clears the
+snooze; a completion that happened while snoozed then shows as done. A snooze
+belongs to one agent session: it ends when the agent exits or a new session
+starts in the pane. It survives a restart when the agent resumes. In the TUI,
+right-click an agent and choose
+**Snooze** or **Wake**.
 
 After `pane move`, use `.result.move_result.pane.pane_id` for later commands. A cross-workspace move changes the workspace-qualified pane ID; the prior value remains at `.result.move_result.previous_pane_id`. The running process keeps its launch-time `HERDR_PANE_ID`, `HERDR_TAB_ID`, and `HERDR_WORKSPACE_ID`; Herdr retains the old pane ID as an alias for that terminal, so pane commands using `--current` still resolve it. A live agent name follows the terminal and continues to resolve after the move.
 

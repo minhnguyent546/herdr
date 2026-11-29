@@ -355,6 +355,8 @@ pub(super) struct ClientNavigatorRow {
     pub(super) detail: String,
     pub(super) agent: Option<String>,
     pub(super) status: Option<crate::api::schema::AgentStatus>,
+    /// A snoozed agent at rest, shown instead of its status.
+    pub(super) snoozed: bool,
     pub(super) stale: bool,
     pub(super) current: bool,
     pub(super) target: ClientNavigatorTarget,
@@ -525,6 +527,8 @@ pub(super) enum ClientContextMenuAction {
     Zoom,
     ToggleRightClickPassthrough,
     MarkUnread,
+    Snooze,
+    Wake,
     ClosePane,
 }
 
@@ -551,6 +555,11 @@ pub(super) enum ClientContextMenuTarget {
         /// An idle agent the user is not looking at, on a server that
         /// supports `pane.mark_unread`.
         can_mark_unread: bool,
+        /// An agent that is not snoozed or blocked, on a server that supports
+        /// `pane.snooze`.
+        can_snooze: bool,
+        /// A snoozed pane, on a server that supports `pane.wake`.
+        can_wake: bool,
     },
 }
 
