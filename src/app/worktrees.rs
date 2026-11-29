@@ -18,22 +18,29 @@ impl App {
             .map(|space| space.key.clone());
 
         self.state.selected = ws_idx;
-        self.state.close_selected_workspace();
-
-        if !removed_workspace_was_active {
+        let previous_focus = self.state.current_pane_focus_target();
+        let close_indices = self.state.workspace_close_indices(ws_idx);
+        if !self.state.remove_workspaces(close_indices) {
             return;
         }
-        let Some(parent_key) = parent_key else {
-            return;
-        };
-        let Some(parent_idx) = self.state.workspaces.iter().position(|workspace| {
-            workspace
-                .worktree_space()
-                .is_some_and(|space| !space.is_linked_worktree && space.key == parent_key)
-        }) else {
-            return;
-        };
-        self.state.switch_workspace(parent_idx);
+
+        // Acknowledge only the final focus target, never the workspace that
+        // removal promoted on the way to the parent checkout.
+        let parent_idx = parent_key
+            .filter(|_| removed_workspace_was_active)
+            .and_then(|parent_key| {
+                self.state.workspaces.iter().position(|workspace| {
+                    workspace
+                        .worktree_space()
+                        .is_some_and(|space| !space.is_linked_worktree && space.key == parent_key)
+                })
+            });
+        match parent_idx {
+            Some(parent_idx) => self.state.switch_workspace(parent_idx),
+            None => {
+                self.state.finish_pane_focus_transition_from(previous_focus);
+            }
+        }
     }
 
     pub(crate) fn shutdown_workspace_terminal_runtimes_for_worktree_remove(
@@ -75,5 +82,54 @@ mod tests {
             cfg!(windows)
         );
         assert!(App::should_shutdown_workspace_terminal_runtimes_for_worktree_remove(true));
+    }
+
+    fn membership(checkout: &str, linked: bool) -> crate::workspace::WorktreeSpaceMembership {
+        crate::workspace::WorktreeSpaceMembership {
+            key: "repo-key".into(),
+            label: "herdr".into(),
+            repo_root: "/repo/herdr".into(),
+            checkout_path: checkout.into(),
+            is_linked_worktree: linked,
+        }
+    }
+
+    #[test]
+    fn removing_active_linked_worktree_reads_only_the_parent_checkout() {
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            &crate::config::Config::default(),
+            crate::app::AppPolicy::TEST,
+            None,
+            api_rx,
+            crate::api::EventHub::default(),
+        );
+        let mut parent = crate::workspace::Workspace::test_new("main");
+        parent.worktree_space = Some(membership("/repo/herdr", false));
+        let unrelated = crate::workspace::Workspace::test_new("unrelated");
+        let mut linked = crate::workspace::Workspace::test_new("issue");
+        linked.worktree_space = Some(membership("/repo/herdr-issue", true));
+        app.state.workspaces = vec![parent, unrelated, linked];
+        app.state.ensure_test_terminals();
+        app.state.active = Some(2);
+        app.state.selected = 2;
+        let parent_pane = app.state.workspaces[0].tabs[0].root_pane;
+        let unrelated_pane = app.state.workspaces[1].tabs[0].root_pane;
+        for (ws_idx, pane_id) in [(0, parent_pane), (1, unrelated_pane)] {
+            app.state.workspaces[ws_idx]
+                .pane_state_mut(pane_id)
+                .unwrap()
+                .seen = false;
+        }
+
+        app.close_removed_linked_worktree_workspace(2);
+
+        assert_eq!(app.state.active, Some(0));
+        assert!(app.state.workspaces[0].tabs[0].panes[&parent_pane].seen);
+        assert!(
+            !app.state.workspaces[1].tabs[0].panes[&unrelated_pane].seen,
+            "removal passed over this workspace without showing it"
+        );
+        app.state.assert_invariants_for_test();
     }
 }

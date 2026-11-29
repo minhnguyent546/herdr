@@ -516,13 +516,63 @@ impl AppState {
         self.finish_pane_focus_transition()
     }
 
-    /// Mark one pane read while the outer terminal is not explicitly
-    /// unfocused.
+    /// Mark the focused pane read after an automatic focus change. While shell
+    /// clients are attached, `set_attended_panes` acknowledges instead: the
+    /// global active pane may belong to a different client's view.
     pub(crate) fn mark_pane_seen(&mut self, ws_idx: usize, pane_id: PaneId) -> bool {
-        if self.outer_terminal_focus == Some(false) {
+        if self.attended_panes.is_some() || self.outer_terminal_focus == Some(false) {
             return false;
         }
         self.acknowledge_pane(ws_idx, pane_id)
+    }
+
+    pub(crate) fn pane_is_attended(&self, ws_idx: usize, pane_id: PaneId) -> bool {
+        match &self.attended_panes {
+            Some(attended) => self.workspaces.get(ws_idx).is_some_and(|workspace| {
+                attended.contains(&PaneFocusTarget {
+                    workspace_id: workspace.id.clone(),
+                    pane_id,
+                })
+            }),
+            None => focused_pane_is_attended(
+                self.pane_is_focused(ws_idx, pane_id),
+                self.outer_terminal_focus,
+            ),
+        }
+    }
+
+    /// Replace the server-computed attended set and mark read every pane that
+    /// just became attended. Returns whether any read state changed.
+    pub(crate) fn set_attended_panes(
+        &mut self,
+        attended: Option<std::collections::HashSet<PaneFocusTarget>>,
+    ) -> bool {
+        if self.attended_panes == attended {
+            return false;
+        }
+        let previous = std::mem::replace(&mut self.attended_panes, attended);
+        let Some(current) = &self.attended_panes else {
+            return false;
+        };
+        let newly_attended: Vec<(usize, PaneId)> = current
+            .iter()
+            .filter(|target| {
+                previous
+                    .as_ref()
+                    .is_none_or(|previous| !previous.contains(target))
+            })
+            .filter_map(|target| {
+                self.workspaces
+                    .iter()
+                    .position(|workspace| workspace.id == target.workspace_id)
+                    .map(|ws_idx| (ws_idx, target.pane_id))
+            })
+            .collect();
+        let mut changed = false;
+        for (ws_idx, pane_id) in newly_attended {
+            changed |= self.acknowledge_pane(ws_idx, pane_id);
+        }
+        changed
     }
 
     /// Mark one pane read regardless of outer terminal focus. For explicit
@@ -741,13 +791,22 @@ impl AppState {
     }
 
     pub(crate) fn close_workspaces(&mut self, close_indices: Vec<usize>) {
-        if self.workspaces.is_empty() {
-            return;
-        }
-        self.mark_session_dirty();
         // Removing a workspace promotes another workspace's focused pane
         // without explicit navigation; acknowledge that survivor afterwards.
         let previous_focus = self.current_pane_focus_target();
+        if self.remove_workspaces(close_indices) {
+            self.finish_pane_focus_transition_from(previous_focus);
+        }
+    }
+
+    /// Structural workspace removal. Returns whether any workspace remains
+    /// active, so callers that navigate further can acknowledge only their
+    /// final focus target.
+    pub(crate) fn remove_workspaces(&mut self, close_indices: Vec<usize>) -> bool {
+        if self.workspaces.is_empty() {
+            return false;
+        }
+        self.mark_session_dirty();
 
         let mut terminal_ids = Vec::new();
         let mut pane_ids = Vec::new();
@@ -770,6 +829,7 @@ impl AppState {
         if self.workspaces.is_empty() {
             self.active = None;
             self.selected = 0;
+            false
         } else {
             // Keep focus on the previously focused workspace
             if let Some(id) = active_workspace_id {
@@ -781,7 +841,7 @@ impl AppState {
                 self.selected = self.workspaces.len() - 1;
             }
             self.active = Some(self.selected);
-            self.finish_pane_focus_transition_from(previous_focus);
+            true
         }
     }
 }
@@ -1913,10 +1973,7 @@ impl AppState {
         change: &EffectiveStateChange,
         suppress_completion: bool,
     ) -> Option<bool> {
-        let pane_is_attended = focused_pane_is_attended(
-            self.pane_is_focused(ws_idx, pane_id),
-            self.outer_terminal_focus,
-        );
+        let pane_is_attended = self.pane_is_attended(ws_idx, pane_id);
         let pane = self.workspaces[ws_idx]
             .tabs
             .iter_mut()

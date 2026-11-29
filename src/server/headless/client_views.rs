@@ -200,28 +200,36 @@ impl HeadlessServer {
         true
     }
 
-    /// Mark read the focused pane of the tab this client is viewing. The
-    /// server-wide default target can belong to another client.
-    pub(super) fn acknowledge_client_focused_pane(&mut self, client_id: u64) -> bool {
-        let Some(target) = self
-            .shell_target_for_client(client_id)
-            .or_else(|| self.default_shell_target())
-        else {
-            return false;
-        };
-        let Some(pane_id) = self
-            .app
-            .state
-            .workspaces
-            .get(target.workspace_index)
-            .and_then(|workspace| workspace.tabs.get(target.tab_index))
-            .map(|tab| tab.layout.focused())
-        else {
-            return false;
-        };
-        self.app
-            .state
-            .mark_pane_seen(target.workspace_index, pane_id)
+    /// Recompute which panes focused shell clients are looking at and mark
+    /// newly attended panes read. Runs after the loop's event handling so
+    /// intermediate focus states inside one request never count as viewed.
+    /// Without shell clients, the active-pane fallback keeps the public API's
+    /// headless read semantics.
+    pub(super) fn refresh_attended_panes(&mut self) -> bool {
+        if !self.clients.values().any(|client| client.is_shell_client()) {
+            return self.app.state.set_attended_panes(None);
+        }
+        let attended = self
+            .clients
+            .iter()
+            .filter(|(_, client)| {
+                client.is_active_shell_client() && client.outer_terminal_focus != Some(false)
+            })
+            .filter_map(|(&client_id, _)| self.shell_focus_target(client_id))
+            .filter_map(|target| {
+                Some(crate::app::state::PaneFocusTarget {
+                    workspace_id: self
+                        .app
+                        .state
+                        .workspaces
+                        .get(target.workspace_index)?
+                        .id
+                        .clone(),
+                    pane_id: target.pane_id,
+                })
+            })
+            .collect();
+        self.app.state.set_attended_panes(Some(attended))
     }
 
     fn set_default_shell_target_from_client(&mut self, client_id: u64) -> bool {

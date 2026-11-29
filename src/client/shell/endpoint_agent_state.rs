@@ -13,6 +13,13 @@ pub(super) struct EndpointAgentPresentation {
         Option<u64>,
         crate::protocol::endpoint::EndpointAgentCompletions,
     )>,
+    pending_attention: Option<(
+        Option<u64>,
+        crate::protocol::endpoint::EndpointPaneAttention,
+    )>,
+    /// Unread panes reported by the server for the current snapshot. `None`
+    /// means the server does not share read state, so this client derives it.
+    server_unread: Option<HashSet<String>>,
 }
 
 impl EndpointAgentPresentation {
@@ -33,6 +40,25 @@ impl EndpointAgentPresentation {
             return;
         }
         self.pending_completions = Some((generation, completions));
+    }
+
+    pub(super) fn receive_pane_attention(
+        &mut self,
+        generation: Option<u64>,
+        attention: crate::protocol::endpoint::EndpointPaneAttention,
+    ) {
+        if self
+            .pending_attention
+            .as_ref()
+            .is_some_and(|(current_generation, current)| {
+                *current_generation == generation
+                    && current.boot_id == attention.boot_id
+                    && current.revision >= attention.revision
+            })
+        {
+            return;
+        }
+        self.pending_attention = Some((generation, attention));
     }
 
     #[cfg(test)]
@@ -77,6 +103,36 @@ impl EndpointAgentPresentation {
                     && projection.revision == snapshot.revision
             })
             .map(|(_, projection)| projection.completions);
+        // Kept rather than taken so re-projecting the same revision stays
+        // server-authoritative.
+        let server_attention =
+            self.pending_attention
+                .as_ref()
+                .is_some_and(|(received_generation, attention)| {
+                    *received_generation == generation
+                        && attention.boot_id == snapshot.boot_id
+                        && attention.revision == snapshot.revision
+                });
+        self.server_unread = server_attention.then(|| {
+            snapshot
+                .agents
+                .iter()
+                .filter(|agent| agent.agent_status == AgentStatus::Done)
+                .map(|agent| agent.pane_id.clone())
+                .collect()
+        });
+        if server_attention {
+            // Mirror server reads locally so a later snapshot without the
+            // companion cannot resurrect Done for panes already read.
+            for agent in snapshot
+                .agents
+                .iter()
+                .filter(|agent| agent.agent_status != AgentStatus::Done)
+            {
+                let acknowledged = self.acknowledged.entry(agent.pane_id.clone()).or_default();
+                *acknowledged = (*acknowledged).max(agent.state_change_seq);
+            }
+        }
         for agent in &mut snapshot.agents {
             match agent.agent_status {
                 AgentStatus::Working => {
@@ -121,7 +177,8 @@ impl EndpointAgentPresentation {
         surface: &PaneSurfaceFrame,
         outer_focused: Option<bool>,
     ) -> bool {
-        if outer_focused == Some(false)
+        if self.server_unread.is_some()
+            || outer_focused == Some(false)
             || self.boot_id.as_deref() != Some(surface.boot_id.as_str())
             || snapshot.boot_id != surface.boot_id
             || snapshot.revision != surface.projection_revision
@@ -154,6 +211,9 @@ impl EndpointAgentPresentation {
     }
 
     pub(super) fn seen(&self, agent: &ClientShellAgent) -> bool {
+        if let Some(unread) = &self.server_unread {
+            return !unread.contains(&agent.pane_id);
+        }
         self.completed.get(&agent.pane_id).is_none_or(|completion| {
             self.acknowledged
                 .get(&agent.pane_id)
@@ -461,6 +521,114 @@ mod tests {
             completed_for_background.agents[0].agent_status,
             AgentStatus::Done
         );
+    }
+
+    fn attention(boot: &str, revision: u64) -> crate::protocol::endpoint::EndpointPaneAttention {
+        crate::protocol::endpoint::EndpointPaneAttention {
+            boot_id: boot.into(),
+            revision,
+        }
+    }
+
+    fn project_with_attention(
+        presentation: &mut EndpointAgentPresentation,
+        status: AgentStatus,
+        sequence: u64,
+        revision: u64,
+    ) -> ClientShellSnapshot {
+        let mut snapshot = snapshot(status, sequence, revision);
+        presentation.receive_pane_attention(Some(1), attention(&snapshot.boot_id, revision));
+        presentation.project_snapshot_for_generation(&mut snapshot, Some(1));
+        snapshot
+    }
+
+    #[test]
+    fn server_attention_keeps_unread_done_on_first_snapshot() {
+        let mut presentation = EndpointAgentPresentation::default();
+
+        let snapshot = project_with_attention(&mut presentation, AgentStatus::Done, 4, 1);
+
+        assert_eq!(snapshot.agents[0].agent_status, AgentStatus::Done);
+        assert!(!presentation.seen(&snapshot.agents[0]));
+    }
+
+    #[test]
+    fn server_attention_reports_read_completion_as_idle() {
+        let mut presentation = EndpointAgentPresentation::default();
+        project_with_attention(&mut presentation, AgentStatus::Working, 4, 1);
+
+        let snapshot = project_with_attention(&mut presentation, AgentStatus::Idle, 5, 2);
+
+        assert_eq!(snapshot.agents[0].agent_status, AgentStatus::Idle);
+    }
+
+    #[test]
+    fn server_attention_disables_client_surface_acknowledgement() {
+        let mut presentation = EndpointAgentPresentation::default();
+        project_with_attention(&mut presentation, AgentStatus::Working, 4, 1);
+        let mut completed = project_with_attention(&mut presentation, AgentStatus::Done, 5, 2);
+
+        assert!(!presentation.acknowledge_surface(&mut completed, &surface(2), Some(true)));
+        assert_eq!(completed.agents[0].agent_status, AgentStatus::Done);
+    }
+
+    #[test]
+    fn reprojecting_the_same_revision_stays_server_authoritative() {
+        let mut presentation = EndpointAgentPresentation::default();
+        // A first snapshot that is unread on the server. The client-local
+        // baseline would show it Idle, so only server authority keeps Done.
+        project_with_attention(&mut presentation, AgentStatus::Done, 4, 1);
+
+        let mut again = snapshot(AgentStatus::Done, 4, 1);
+        presentation.project_snapshot_for_generation(&mut again, Some(1));
+
+        assert_eq!(again.agents[0].agent_status, AgentStatus::Done);
+        assert!(!presentation.acknowledge_surface(&mut again, &surface(1), Some(true)));
+    }
+
+    #[test]
+    fn older_pane_attention_does_not_replace_a_newer_one() {
+        let mut presentation = EndpointAgentPresentation::default();
+        let mut current = snapshot(AgentStatus::Done, 4, 3);
+        presentation.receive_pane_attention(Some(1), attention(&current.boot_id, 3));
+        presentation.receive_pane_attention(Some(1), attention(&current.boot_id, 2));
+
+        presentation.project_snapshot_for_generation(&mut current, Some(1));
+
+        assert_eq!(current.agents[0].agent_status, AgentStatus::Done);
+    }
+
+    #[test]
+    fn snapshot_without_companion_does_not_resurrect_a_server_read_completion() {
+        let mut presentation = EndpointAgentPresentation::default();
+        project_with_attention(&mut presentation, AgentStatus::Working, 4, 1);
+        project_with_attention(&mut presentation, AgentStatus::Idle, 5, 2);
+
+        let mut fallback = snapshot(AgentStatus::Idle, 5, 3);
+        presentation.project_snapshot_for_generation(&mut fallback, Some(1));
+
+        assert_eq!(fallback.agents[0].agent_status, AgentStatus::Idle);
+    }
+
+    #[test]
+    fn server_attention_is_scoped_to_boot_revision_and_connection() {
+        for (boot, revision, generation) in [
+            ("old-boot", 1, Some(1)),
+            ("endpoint-boot", 2, Some(1)),
+            ("endpoint-boot", 1, Some(0)),
+        ] {
+            let mut presentation = EndpointAgentPresentation::default();
+            presentation.receive_pane_attention(generation, attention(boot, revision));
+            let mut snapshot = snapshot(AgentStatus::Done, 4, 1);
+
+            presentation.project_snapshot_for_generation(&mut snapshot, Some(1));
+
+            assert_eq!(
+                snapshot.agents[0].agent_status,
+                AgentStatus::Idle,
+                "local baseline applies for {boot} rev {revision} gen {generation:?}"
+            );
+        }
     }
 
     #[test]

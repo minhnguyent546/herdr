@@ -532,6 +532,7 @@ impl App {
 
         if was_overlay_active && self.state.active == Some(overlay.ws_idx) {
             self.state.mode = Mode::Terminal;
+            self.state.finish_pane_focus_transition();
         }
     }
 
@@ -2257,6 +2258,28 @@ mod tests {
         assert_eq!(tab.layout.focused(), previous_focus);
         assert!(tab.zoomed);
         assert!(app.overlay_panes.is_empty());
+    }
+
+    #[test]
+    fn overlay_exit_reads_the_pane_focus_returns_to() {
+        let mut workspace = crate::workspace::Workspace::test_new("overlay");
+        let previous_focus = workspace.tabs[0].root_pane;
+        let _other = workspace.test_split(ratatui::layout::Direction::Horizontal);
+        let overlay_pane = workspace.test_split(ratatui::layout::Direction::Horizontal);
+        let mut app = app_with_overlay(workspace, overlay_pane, previous_focus, false);
+        app.state.workspaces[0]
+            .pane_state_mut(previous_focus)
+            .unwrap()
+            .seen = false;
+
+        app.handle_internal_event(AppEvent::PaneDied {
+            pane_id: overlay_pane,
+            exit_reason: crate::platform::ChildExitReason::Exited,
+        });
+
+        let tab = &app.state.workspaces[0].tabs[0];
+        assert_eq!(tab.layout.focused(), previous_focus);
+        assert!(tab.panes[&previous_focus].seen);
     }
 
     #[test]

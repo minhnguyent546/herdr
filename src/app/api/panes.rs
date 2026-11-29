@@ -1274,6 +1274,9 @@ impl App {
             self.state
                 .record_pane_focus_change(previous_focus, target_ws_idx, moved_pane_id);
             self.state.mode = crate::app::Mode::Terminal;
+        } else {
+            // Moving the focused pane away promotes another pane into focus.
+            self.state.finish_pane_focus_transition_from(previous_focus);
         }
         let created_workspace = created_workspace.then(|| self.workspace_info(target_ws_idx));
         let created_tab = if created_tab {
@@ -3817,6 +3820,40 @@ mod tests {
             app.state.workspaces[0].tabs[0].layout.focused(),
             previously_focused
         );
+    }
+
+    #[test]
+    fn api_pane_move_without_focus_reads_the_pane_promoted_in_the_source_tab() {
+        let mut app = app_with_linked_worktree();
+        let sibling = app.state.workspaces[0].tabs[0].root_pane;
+        let moved = app.state.workspaces[0].test_split(ratatui::layout::Direction::Horizontal);
+        let target_tab = app.state.workspaces[0].test_add_tab(Some("target"));
+        seed_terminal_states(&mut app);
+        app.state.active = Some(0);
+        app.state.workspaces[0].active_tab = 0;
+        app.state.workspaces[0]
+            .pane_state_mut(sibling)
+            .unwrap()
+            .seen = false;
+        let moved_public = app.public_pane_id(0, moved).unwrap();
+        let target_tab_public = app.public_tab_id(0, target_tab).unwrap();
+
+        app.handle_pane_move(
+            "req".into(),
+            PaneMoveParams {
+                pane_id: moved_public,
+                destination: PaneMoveDestination::Tab {
+                    tab_id: target_tab_public,
+                    target_pane_id: None,
+                    split: SplitDirection::Right,
+                    ratio: None,
+                },
+                focus: false,
+            },
+        );
+
+        assert_eq!(app.state.workspaces[0].focused_pane_id(), Some(sibling));
+        assert!(app.state.workspaces[0].tabs[0].panes[&sibling].seen);
     }
 
     #[test]

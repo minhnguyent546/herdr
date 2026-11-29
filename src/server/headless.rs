@@ -535,6 +535,13 @@ impl HeadlessServer {
                 needs_graphics_render = false;
             }
 
+            // Every handler that can move focus requests a full render, so
+            // refresh read attendance once, after this iteration's drains and
+            // before the snapshot is built.
+            if needs_full_render && self.refresh_attended_panes() {
+                needs_render = true;
+            }
+
             self.drain_client_config_reload_request();
             self.sync_immediate_pty_sources();
             self.stream_host_mouse_capture_mode();
@@ -691,6 +698,11 @@ impl HeadlessServer {
                     }
                 }
             }
+            // Refresh before the next iteration drains more events, so a
+            // completion queued behind a focus change sees the new view.
+            if needs_full_render && self.refresh_attended_panes() {
+                needs_render = true;
+            }
         }
 
         // Save session on exit.
@@ -842,9 +854,6 @@ impl HeadlessServer {
         let server_keybindings = self.server_keybindings.clone();
         apply_keybindings(&mut self.app, &server_keybindings);
         self.sync_visible_server_config_diagnostic(false);
-        if outer_terminal_focus == Some(true) {
-            self.acknowledge_client_focused_pane(client_id);
-        }
         self.app.set_host_terminal_appearance_state(
             host_terminal_appearance,
             host_terminal_appearance_explicit,
@@ -984,6 +993,9 @@ impl HeadlessServer {
                 self.send_shell_focus_target(target, crate::ghostty::FocusEvent::Lost);
             }
         }
+        // Clients are also dropped mid-render on write failure. Removal can
+        // only shrink the attended set, so this never marks a pane read.
+        self.refresh_attended_panes();
         if was_foreground {
             self.promote_latest_remaining_client()
         } else {
@@ -2007,6 +2019,18 @@ impl HeadlessServer {
                         return false;
                     }
                 };
+                let attention_message = match crate::protocol::endpoint::pane_attention_message(
+                    &crate::protocol::endpoint::EndpointPaneAttention {
+                        boot_id: seed_snapshot.boot_id.clone(),
+                        revision: seed_snapshot.revision,
+                    },
+                ) {
+                    Ok(message) => message,
+                    Err(err) => {
+                        warn!(client_id, err = %err, "failed to encode pane attention");
+                        return false;
+                    }
+                };
                 connection.shell_location = Some(location);
                 connection.shell_snapshot = Some(seed_snapshot);
                 connection.shell_agent_completions = Some(completion_projection);
@@ -2019,6 +2043,7 @@ impl HeadlessServer {
                     self.send_to_client(client_id, message);
                 }
                 self.send_to_client(client_id, completion_message);
+                self.send_to_client(client_id, attention_message);
                 self.send_to_client(client_id, snapshot_message);
                 if surface_active {
                     self.foreground_client_id = Some(client_id);

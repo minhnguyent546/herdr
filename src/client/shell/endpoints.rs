@@ -339,6 +339,23 @@ impl ClientShellState {
         }
     }
 
+    pub(crate) fn set_endpoint_pane_attention(
+        &mut self,
+        endpoint_id: &ClientEndpointId,
+        generation: u64,
+        attention: crate::protocol::endpoint::EndpointPaneAttention,
+    ) {
+        if let Some(endpoint) = self
+            .endpoints
+            .iter_mut()
+            .find(|endpoint| &endpoint.endpoint_id == endpoint_id)
+        {
+            endpoint
+                .agent_presentation
+                .receive_pane_attention(Some(generation), attention);
+        }
+    }
+
     pub(crate) fn set_endpoint_agent_view_projection_for_generation(
         &mut self,
         endpoint_id: &ClientEndpointId,

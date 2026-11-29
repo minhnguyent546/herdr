@@ -10,6 +10,7 @@ pub(crate) enum EndpointControlMessage {
     HealthPong,
     AgentViewProjection(DecodedAgentViewProjection),
     AgentCompletions(crate::protocol::endpoint::EndpointAgentCompletions),
+    PaneAttention(crate::protocol::endpoint::EndpointPaneAttention),
     Snapshot(Box<crate::protocol::ClientShellSnapshot>),
     Ignored,
 }
@@ -24,6 +25,11 @@ pub(crate) fn decode_endpoint_control(
     if kind == crate::protocol::endpoint::AGENT_COMPLETIONS_KIND {
         return Ok(serde_json::from_str(data)
             .map(EndpointControlMessage::AgentCompletions)
+            .unwrap_or(EndpointControlMessage::Ignored));
+    }
+    if kind == crate::protocol::endpoint::PANE_ATTENTION_KIND {
+        return Ok(serde_json::from_str(data)
+            .map(EndpointControlMessage::PaneAttention)
             .unwrap_or(EndpointControlMessage::Ignored));
     }
     if kind == crate::protocol::endpoint::AGENT_VIEW_PROJECTION_KIND {
@@ -79,6 +85,30 @@ mod tests {
     fn unknown_optional_controls_are_ignored() {
         assert!(matches!(
             decode_endpoint_control("future.optional", "not json").unwrap(),
+            EndpointControlMessage::Ignored
+        ));
+    }
+
+    #[test]
+    fn pane_attention_control_round_trips_and_invalid_data_is_ignored() {
+        let attention = crate::protocol::endpoint::EndpointPaneAttention {
+            boot_id: "boot".into(),
+            revision: 4,
+        };
+        let crate::protocol::ServerMessage::EndpointControl { kind, data } =
+            crate::protocol::endpoint::pane_attention_message(&attention).unwrap()
+        else {
+            panic!("expected optional control");
+        };
+        assert_eq!(kind, "endpoint.pane-attention.v1");
+        let EndpointControlMessage::PaneAttention(decoded) =
+            decode_endpoint_control(&kind, &data).unwrap()
+        else {
+            panic!("expected pane attention");
+        };
+        assert_eq!(decoded, attention);
+        assert!(matches!(
+            decode_endpoint_control(&kind, "invalid").unwrap(),
             EndpointControlMessage::Ignored
         ));
     }

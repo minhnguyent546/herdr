@@ -666,6 +666,23 @@ impl HeadlessServer {
                                 continue;
                             }
                         };
+                    let attention_framed = match crate::protocol::endpoint::pane_attention_message(
+                        &crate::protocol::endpoint::EndpointPaneAttention {
+                            boot_id: candidate.boot_id.clone(),
+                            revision: candidate.revision,
+                        },
+                    )
+                    .map_err(std::io::Error::other)
+                    .and_then(|message| {
+                        Self::frame_server_message(&message).map_err(std::io::Error::other)
+                    }) {
+                        Ok(message) => message,
+                        Err(err) => {
+                            warn!(client_id, err = %err, "failed to frame pane attention");
+                            broken_clients.push(client_id);
+                            continue;
+                        }
+                    };
                     let projection_message = if agent_view.is_some()
                         || client.shell_agent_view.is_some()
                     {
@@ -719,6 +736,7 @@ impl HeadlessServer {
                     };
                     if projection_framed.is_some_and(|framed| writer.control.send(framed).is_err())
                         || writer.control.send(completion_framed).is_err()
+                        || writer.control.send(attention_framed).is_err()
                         || writer.control.send(snapshot_framed).is_err()
                     {
                         broken_clients.push(client_id);

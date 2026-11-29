@@ -282,6 +282,17 @@ fn profile_snapshot_encoding(
                 bincode::serde::encode_to_vec(companion, bincode::config::standard())
                     .expect("benchmark completion projection should frame"),
             );
+            let attention = crate::protocol::endpoint::pane_attention_message(
+                &crate::protocol::endpoint::EndpointPaneAttention {
+                    boot_id: snapshot.boot_id.clone(),
+                    revision: snapshot.revision,
+                },
+            )
+            .expect("benchmark pane attention should serialize");
+            black_box(
+                bincode::serde::encode_to_vec(attention, bincode::config::standard())
+                    .expect("benchmark pane attention should frame"),
+            );
             let message = crate::protocol::endpoint::snapshot_message(&snapshot)
                 .expect("benchmark snapshot should serialize");
             black_box(

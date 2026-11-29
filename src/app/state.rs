@@ -772,7 +772,7 @@ pub struct ProductAnnouncementState {
     pub preview: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct PaneFocusTarget {
     pub workspace_id: String,
     pub pane_id: PaneId,
@@ -819,6 +819,10 @@ pub struct AppState {
     /// Last reported focus state for the outer terminal hosting herdr.
     /// None means unsupported or not yet reported, which preserves active-pane suppression.
     pub outer_terminal_focus: Option<bool>,
+    /// Panes a focused client-owned shell is looking at, maintained by the
+    /// headless server. None when no shell client is attached; read state
+    /// then follows the active pane and `outer_terminal_focus`.
+    pub(crate) attended_panes: Option<std::collections::HashSet<PaneFocusTarget>>,
     // Config
     pub prefix_keys: Vec<(KeyCode, KeyModifiers)>,
     /// Virtual terminal size (columns, rows) used when no client is attached.
@@ -1061,6 +1065,7 @@ impl AppState {
             toast: None,
             pending_agent_notifications: std::collections::HashMap::new(),
             outer_terminal_focus: None,
+            attended_panes: None,
             prefix_keys: vec![(KeyCode::Char('b'), KeyModifiers::CONTROL)],
             headless_size: (
                 crate::config::DEFAULT_HEADLESS_COLS,

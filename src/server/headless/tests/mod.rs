@@ -32,10 +32,14 @@ fn client_shell_projection(
     };
     let completions: protocol::endpoint::EndpointAgentCompletions =
         serde_json::from_str(&read_control(protocol::endpoint::AGENT_COMPLETIONS_KIND)).unwrap();
+    let attention: protocol::endpoint::EndpointPaneAttention =
+        serde_json::from_str(&read_control(protocol::endpoint::PANE_ATTENTION_KIND)).unwrap();
     let snapshot: Box<protocol::ClientShellSnapshot> =
         serde_json::from_str(&read_control(protocol::endpoint::ENDPOINT_SNAPSHOT_KIND)).unwrap();
     assert_eq!(completions.boot_id, snapshot.boot_id);
     assert_eq!(completions.revision, snapshot.revision);
+    assert_eq!(attention.boot_id, snapshot.boot_id);
+    assert_eq!(attention.revision, snapshot.revision);
     (snapshot, completions)
 }
 
@@ -2126,13 +2130,26 @@ async fn client_local_navigation_does_not_emit_global_focus_transitions() {
     shutdown_test_runtimes(&mut server);
 }
 
-fn two_clients_on_separate_tabs_with_unread_second_pane(
-    server: &mut HeadlessServer,
-) -> (crate::layout::PaneId, crate::layout::PaneId, String) {
+/// Tab 1 holds `a`. Tab 2 is split into `b` (focused) and `c`. Clients 71
+/// and 72 both start on tab 1, which stays the server-wide default target.
+struct ReadStateFixture {
+    a: crate::layout::PaneId,
+    b: crate::layout::PaneId,
+    c: crate::layout::PaneId,
+    second_tab_id: String,
+    // Dropping a receiver makes the next send remove that client.
+    _channels: Vec<std::sync::mpsc::Receiver<Vec<u8>>>,
+}
+
+fn read_state_fixture(server: &mut HeadlessServer) -> ReadStateFixture {
     let mut workspace = crate::workspace::Workspace::test_new("read-state");
-    let first_pane = workspace.tabs[0].root_pane;
+    let a = workspace.tabs[0].root_pane;
     let second_tab = workspace.test_add_tab(Some("second"));
-    let second_pane = workspace.tabs[second_tab].root_pane;
+    workspace.switch_tab(second_tab);
+    let b = workspace.tabs[second_tab].root_pane;
+    let c = workspace.test_split(ratatui::layout::Direction::Horizontal);
+    workspace.tabs[second_tab].layout.focus_pane(b);
+    workspace.switch_tab(0);
     server.app.state.workspaces = vec![workspace];
     server.app.state.ensure_test_terminals();
     server.app.state.active = Some(0);
@@ -2140,18 +2157,44 @@ fn two_clients_on_separate_tabs_with_unread_second_pane(
     server.app.state.mode = crate::app::Mode::Terminal;
     let second_tab_id = server.app.public_tab_id(0, second_tab).unwrap();
 
-    let (first_control, _) = connect_matching_test_shell(server, 71);
-    let (second_control, _) = connect_matching_test_shell(server, 72);
+    let (first_control, first_render) = connect_matching_test_shell(server, 71);
+    let (second_control, second_render) = connect_matching_test_shell(server, 72);
     let _ = first_control.recv().expect("first snapshot");
     let _ = second_control.recv().expect("second snapshot");
-    assert!(server.focus_shell_client_on_tab(72, &second_tab_id));
-    for pane_id in [first_pane, second_pane] {
+    ReadStateFixture {
+        a,
+        b,
+        c,
+        second_tab_id,
+        _channels: vec![first_control, first_render, second_control, second_render],
+    }
+}
+
+fn assert_read_state_clients_connected(server: &HeadlessServer) {
+    assert!(
+        server.clients.contains_key(&71) && server.clients.contains_key(&72),
+        "a test client was dropped, so read-state assertions would be vacuous"
+    );
+}
+
+fn set_client_focus_for_test(server: &mut HeadlessServer, client_id: u64, focused: bool) {
+    server
+        .server_event_tx
+        .try_send(ServerEvent::ClientShellFocus { client_id, focused })
+        .unwrap();
+    // Mirror the run loop: attendance refreshes only after a full render request.
+    if server.drain_server_events() {
+        server.refresh_attended_panes();
+    }
+}
+
+fn mark_unread_for_test(server: &mut HeadlessServer, panes: &[crate::layout::PaneId]) {
+    for &pane_id in panes {
         server.app.state.workspaces[0]
             .pane_state_mut(pane_id)
             .unwrap()
             .seen = false;
     }
-    (first_pane, second_pane, second_tab_id)
 }
 
 fn pane_seen_for_test(server: &HeadlessServer, pane_id: crate::layout::PaneId) -> bool {
@@ -2163,52 +2206,257 @@ fn pane_seen_for_test(server: &HeadlessServer, pane_id: crate::layout::PaneId) -
         .seen
 }
 
-#[tokio::test]
-async fn client_request_retargeting_does_not_mark_its_tab_read() {
-    let mut server = test_headless_server();
-    let (first_pane, second_pane, _) =
-        two_clients_on_separate_tabs_with_unread_second_pane(&mut server);
-    server.clients.get_mut(&72).unwrap().outer_terminal_focus = Some(false);
-    server.app.state.outer_terminal_focus = Some(true);
+fn finish_agent_turn_for_test(server: &mut HeadlessServer, pane_id: crate::layout::PaneId) {
+    let terminal_id = server.app.state.terminal_id_for_pane(0, pane_id).unwrap();
+    server
+        .app
+        .state
+        .terminals
+        .get_mut(&terminal_id)
+        .unwrap()
+        .state = crate::detect::AgentState::Working;
+    server
+        .app
+        .state
+        .handle_app_event(crate::events::AppEvent::StateChanged {
+            pane_id,
+            agent: Some(crate::detect::Agent::Pi),
+            state: crate::detect::AgentState::Idle,
+            visible_blocker: false,
+            visible_working: false,
+            process_exited: false,
+            observed_at: std::time::Instant::now(),
+        });
+}
 
-    let public_pane_id = server.app.public_pane_id(0, second_pane).unwrap();
+fn client_shell_request_for_test(
+    server: &mut HeadlessServer,
+    client_id: u64,
+    method: crate::api::schema::Method,
+) {
     let (respond_to, _response_rx) = std::sync::mpsc::channel();
-    server.handle_client_shell_api_request(
-        72,
+    // Mirror the run loop: attendance refreshes only after a full render request.
+    if server.handle_client_shell_api_request(
+        client_id,
         crate::api::ApiRequestMessage {
             request: crate::api::schema::Request {
-                id: "rename-own-pane".into(),
-                method: crate::api::schema::Method::PaneRename(
-                    crate::api::schema::PaneRenameParams {
-                        pane_id: public_pane_id,
-                        label: Some("renamed".into()),
-                    },
-                ),
+                id: "read-state".into(),
+                method,
             },
             respond_to,
             response_write_complete: None,
         },
+    ) {
+        server.refresh_attended_panes();
+    }
+}
+
+fn queue_client_surface_for_test(server: &mut HeadlessServer, client_id: u64, active: bool) {
+    server
+        .server_event_tx
+        .try_send(ServerEvent::ClientShellEndpointRequest {
+            client_id,
+            boot_id: server.client_shell_boot_id.clone(),
+            request: Box::new(crate::api::schema::Request {
+                id: format!("surface-{active}"),
+                method: crate::api::schema::Method::ClientShellSurfaceSet(
+                    crate::api::schema::ClientShellSurfaceSetParams { active },
+                ),
+            }),
+        })
+        .unwrap();
+}
+
+/// Drain queued server events, refreshing attendance as the run loop does.
+fn drain_server_events_for_test(server: &mut HeadlessServer) {
+    if server.drain_server_events() {
+        server.refresh_attended_panes();
+    }
+}
+
+fn set_client_surface_for_test(server: &mut HeadlessServer, client_id: u64, active: bool) {
+    queue_client_surface_for_test(server, client_id, active);
+    drain_server_events_for_test(server);
+}
+
+#[tokio::test]
+async fn cross_tab_pane_focus_marks_only_the_target_read() {
+    let mut server = test_headless_server();
+    let panes = read_state_fixture(&mut server);
+    set_client_focus_for_test(&mut server, 72, true);
+    mark_unread_for_test(&mut server, &[panes.b, panes.c]);
+
+    let target = server.app.public_pane_id(0, panes.c).unwrap();
+    client_shell_request_for_test(
+        &mut server,
+        72,
+        crate::api::schema::Method::PaneFocus(crate::api::schema::PaneTarget { pane_id: target }),
     );
 
-    assert!(!pane_seen_for_test(&server, second_pane));
-    assert!(!pane_seen_for_test(&server, first_pane));
+    assert!(pane_seen_for_test(&server, panes.c));
+    assert!(
+        !pane_seen_for_test(&server, panes.b),
+        "the tab's previous focus was never shown to the user"
+    );
+    assert_read_state_clients_connected(&server);
     shutdown_test_runtimes(&mut server);
 }
 
 #[tokio::test]
-async fn focused_client_acknowledges_only_the_pane_it_is_viewing() {
+async fn focus_gain_marks_only_that_clients_focused_pane_read() {
     let mut server = test_headless_server();
-    let (first_pane, second_pane, _) =
-        two_clients_on_separate_tabs_with_unread_second_pane(&mut server);
-    server.app.state.outer_terminal_focus = Some(true);
+    let panes = read_state_fixture(&mut server);
+    set_client_focus_for_test(&mut server, 71, false);
+    set_client_focus_for_test(&mut server, 72, false);
+    assert!(server.focus_shell_client_on_tab(72, &panes.second_tab_id));
+    server.refresh_attended_panes();
+    mark_unread_for_test(&mut server, &[panes.a, panes.b, panes.c]);
 
-    assert!(server.acknowledge_client_focused_pane(72));
+    set_client_focus_for_test(&mut server, 72, true);
 
-    assert!(pane_seen_for_test(&server, second_pane));
+    assert!(pane_seen_for_test(&server, panes.b));
     assert!(
-        !pane_seen_for_test(&server, first_pane),
-        "the server-wide default tab belongs to the other client"
+        !pane_seen_for_test(&server, panes.c),
+        "visible split sibling"
     );
+    assert!(
+        !pane_seen_for_test(&server, panes.a),
+        "the server-wide default tab belongs to the unfocused client"
+    );
+    assert_read_state_clients_connected(&server);
+    shutdown_test_runtimes(&mut server);
+}
+
+#[tokio::test]
+async fn completion_read_state_follows_each_clients_own_view() {
+    let mut server = test_headless_server();
+    let panes = read_state_fixture(&mut server);
+    set_client_focus_for_test(&mut server, 71, false);
+    assert!(server.focus_shell_client_on_tab(72, &panes.second_tab_id));
+    set_client_focus_for_test(&mut server, 72, true);
+    assert_eq!(server.app.state.active, Some(0));
+
+    finish_agent_turn_for_test(&mut server, panes.b);
+    finish_agent_turn_for_test(&mut server, panes.a);
+
+    assert!(
+        pane_seen_for_test(&server, panes.b),
+        "focused client is looking at it"
+    );
+    assert!(
+        !pane_seen_for_test(&server, panes.a),
+        "only an unfocused client shows the default tab"
+    );
+    assert_read_state_clients_connected(&server);
+    shutdown_test_runtimes(&mut server);
+}
+
+#[tokio::test]
+async fn pane_death_marks_the_promoted_pane_read_for_the_client_viewing_it() {
+    let mut server = test_headless_server();
+    let panes = read_state_fixture(&mut server);
+    set_client_focus_for_test(&mut server, 71, false);
+    assert!(server.focus_shell_client_on_tab(72, &panes.second_tab_id));
+    set_client_focus_for_test(&mut server, 72, true);
+    mark_unread_for_test(&mut server, &[panes.a, panes.c]);
+
+    if server.handle_internal_event_with_forwarding(crate::events::AppEvent::PaneDied {
+        pane_id: panes.b,
+        exit_reason: crate::platform::ChildExitReason::Exited,
+    }) {
+        server.refresh_attended_panes();
+    }
+
+    assert!(pane_seen_for_test(&server, panes.c));
+    assert!(!pane_seen_for_test(&server, panes.a));
+    assert_read_state_clients_connected(&server);
+    shutdown_test_runtimes(&mut server);
+}
+
+#[tokio::test]
+async fn dropped_client_stops_reading_completions_in_the_pane_it_viewed() {
+    let mut server = test_headless_server();
+    let panes = read_state_fixture(&mut server);
+    set_client_focus_for_test(&mut server, 71, false);
+    assert!(server.focus_shell_client_on_tab(72, &panes.second_tab_id));
+    set_client_focus_for_test(&mut server, 72, true);
+
+    // Write failures during render drop clients outside the event loop.
+    server.remove_client_and_resize_if_needed(72);
+    finish_agent_turn_for_test(&mut server, panes.b);
+
+    assert!(!pane_seen_for_test(&server, panes.b));
+    shutdown_test_runtimes(&mut server);
+}
+
+#[tokio::test]
+async fn unfocused_client_request_does_not_mark_its_view_read() {
+    let mut server = test_headless_server();
+    let panes = read_state_fixture(&mut server);
+    assert!(server.focus_shell_client_on_tab(72, &panes.second_tab_id));
+    set_client_focus_for_test(&mut server, 72, false);
+    mark_unread_for_test(&mut server, &[panes.a, panes.b]);
+
+    let pane_id = server.app.public_pane_id(0, panes.b).unwrap();
+    client_shell_request_for_test(
+        &mut server,
+        72,
+        crate::api::schema::Method::PaneRename(crate::api::schema::PaneRenameParams {
+            pane_id,
+            label: Some("renamed".into()),
+        }),
+    );
+
+    assert!(!pane_seen_for_test(&server, panes.b));
+    assert!(!pane_seen_for_test(&server, panes.a));
+    assert_read_state_clients_connected(&server);
+    shutdown_test_runtimes(&mut server);
+}
+
+#[tokio::test]
+async fn inactive_client_surface_does_not_read_until_reactivated() {
+    let mut server = test_headless_server();
+    let panes = read_state_fixture(&mut server);
+    set_client_focus_for_test(&mut server, 71, false);
+    assert!(server.focus_shell_client_on_tab(72, &panes.second_tab_id));
+    set_client_focus_for_test(&mut server, 72, true);
+    set_client_surface_for_test(&mut server, 72, false);
+
+    finish_agent_turn_for_test(&mut server, panes.b);
+    assert!(
+        !pane_seen_for_test(&server, panes.b),
+        "the client is showing another endpoint"
+    );
+
+    set_client_surface_for_test(&mut server, 72, true);
+    assert!(pane_seen_for_test(&server, panes.b));
+    assert_read_state_clients_connected(&server);
+    shutdown_test_runtimes(&mut server);
+}
+
+#[tokio::test]
+async fn surface_activation_with_unfocused_terminal_keeps_completion_unread() {
+    let mut server = test_headless_server();
+    let panes = read_state_fixture(&mut server);
+    set_client_focus_for_test(&mut server, 71, false);
+    assert!(server.focus_shell_client_on_tab(72, &panes.second_tab_id));
+    set_client_focus_for_test(&mut server, 72, true);
+    set_client_surface_for_test(&mut server, 72, false);
+    finish_agent_turn_for_test(&mut server, panes.b);
+
+    // Activation always reports outer focus right after the surface change.
+    queue_client_surface_for_test(&mut server, 72, true);
+    server
+        .server_event_tx
+        .try_send(ServerEvent::ClientShellFocus {
+            client_id: 72,
+            focused: false,
+        })
+        .unwrap();
+    drain_server_events_for_test(&mut server);
+
+    assert!(!pane_seen_for_test(&server, panes.b));
+    assert_read_state_clients_connected(&server);
     shutdown_test_runtimes(&mut server);
 }
 
