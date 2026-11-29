@@ -2126,6 +2126,92 @@ async fn client_local_navigation_does_not_emit_global_focus_transitions() {
     shutdown_test_runtimes(&mut server);
 }
 
+fn two_clients_on_separate_tabs_with_unread_second_pane(
+    server: &mut HeadlessServer,
+) -> (crate::layout::PaneId, crate::layout::PaneId, String) {
+    let mut workspace = crate::workspace::Workspace::test_new("read-state");
+    let first_pane = workspace.tabs[0].root_pane;
+    let second_tab = workspace.test_add_tab(Some("second"));
+    let second_pane = workspace.tabs[second_tab].root_pane;
+    server.app.state.workspaces = vec![workspace];
+    server.app.state.ensure_test_terminals();
+    server.app.state.active = Some(0);
+    server.app.state.selected = 0;
+    server.app.state.mode = crate::app::Mode::Terminal;
+    let second_tab_id = server.app.public_tab_id(0, second_tab).unwrap();
+
+    let (first_control, _) = connect_matching_test_shell(server, 71);
+    let (second_control, _) = connect_matching_test_shell(server, 72);
+    let _ = first_control.recv().expect("first snapshot");
+    let _ = second_control.recv().expect("second snapshot");
+    assert!(server.focus_shell_client_on_tab(72, &second_tab_id));
+    for pane_id in [first_pane, second_pane] {
+        server.app.state.workspaces[0]
+            .pane_state_mut(pane_id)
+            .unwrap()
+            .seen = false;
+    }
+    (first_pane, second_pane, second_tab_id)
+}
+
+fn pane_seen_for_test(server: &HeadlessServer, pane_id: crate::layout::PaneId) -> bool {
+    server.app.state.workspaces[0]
+        .tabs
+        .iter()
+        .find_map(|tab| tab.panes.get(&pane_id))
+        .unwrap()
+        .seen
+}
+
+#[tokio::test]
+async fn client_request_retargeting_does_not_mark_its_tab_read() {
+    let mut server = test_headless_server();
+    let (first_pane, second_pane, _) =
+        two_clients_on_separate_tabs_with_unread_second_pane(&mut server);
+    server.clients.get_mut(&72).unwrap().outer_terminal_focus = Some(false);
+    server.app.state.outer_terminal_focus = Some(true);
+
+    let public_pane_id = server.app.public_pane_id(0, second_pane).unwrap();
+    let (respond_to, _response_rx) = std::sync::mpsc::channel();
+    server.handle_client_shell_api_request(
+        72,
+        crate::api::ApiRequestMessage {
+            request: crate::api::schema::Request {
+                id: "rename-own-pane".into(),
+                method: crate::api::schema::Method::PaneRename(
+                    crate::api::schema::PaneRenameParams {
+                        pane_id: public_pane_id,
+                        label: Some("renamed".into()),
+                    },
+                ),
+            },
+            respond_to,
+            response_write_complete: None,
+        },
+    );
+
+    assert!(!pane_seen_for_test(&server, second_pane));
+    assert!(!pane_seen_for_test(&server, first_pane));
+    shutdown_test_runtimes(&mut server);
+}
+
+#[tokio::test]
+async fn focused_client_acknowledges_only_the_pane_it_is_viewing() {
+    let mut server = test_headless_server();
+    let (first_pane, second_pane, _) =
+        two_clients_on_separate_tabs_with_unread_second_pane(&mut server);
+    server.app.state.outer_terminal_focus = Some(true);
+
+    assert!(server.acknowledge_client_focused_pane(72));
+
+    assert!(pane_seen_for_test(&server, second_pane));
+    assert!(
+        !pane_seen_for_test(&server, first_pane),
+        "the server-wide default tab belongs to the other client"
+    );
+    shutdown_test_runtimes(&mut server);
+}
+
 #[tokio::test]
 async fn client_local_navigation_emits_pane_focused_only_when_that_client_moves() {
     use api::schema::{EventData, Method, PaneTarget, TabTarget};

@@ -200,6 +200,30 @@ impl HeadlessServer {
         true
     }
 
+    /// Mark read the focused pane of the tab this client is viewing. The
+    /// server-wide default target can belong to another client.
+    pub(super) fn acknowledge_client_focused_pane(&mut self, client_id: u64) -> bool {
+        let Some(target) = self
+            .shell_target_for_client(client_id)
+            .or_else(|| self.default_shell_target())
+        else {
+            return false;
+        };
+        let Some(pane_id) = self
+            .app
+            .state
+            .workspaces
+            .get(target.workspace_index)
+            .and_then(|workspace| workspace.tabs.get(target.tab_index))
+            .map(|tab| tab.layout.focused())
+        else {
+            return false;
+        };
+        self.app
+            .state
+            .mark_pane_seen(target.workspace_index, pane_id)
+    }
+
     fn set_default_shell_target_from_client(&mut self, client_id: u64) -> bool {
         let Some(target) = self.shell_target_for_client(client_id) else {
             return false;
@@ -207,9 +231,11 @@ impl HeadlessServer {
         if self.default_shell_target() == Some(target) {
             return false;
         }
+        // Retargeting for a client request is structural; acknowledging here
+        // would mark panes read for whichever client sent any request.
         self.app
             .state
-            .switch_workspace_tab(target.workspace_index, target.tab_index)
+            .select_workspace_tab(target.workspace_index, target.tab_index)
     }
 
     fn focus_shell_client_on_default_target(&mut self, client_id: u64) -> bool {

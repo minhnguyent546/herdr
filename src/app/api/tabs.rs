@@ -268,6 +268,7 @@ impl App {
             return encode_success(id, ResponseResult::Ok {});
         }
 
+        let previous_focus = self.state.current_pane_focus_target();
         let Some(ws) = self.state.workspaces.get_mut(ws_idx) else {
             return tab_not_found(id, &target.tab_id);
         };
@@ -281,6 +282,7 @@ impl App {
         self.state.remove_plugin_pane_records(pane_ids);
         self.state.remove_unattached_terminal_ids(terminal_ids);
         self.shutdown_detached_terminal_runtimes();
+        self.state.finish_pane_focus_transition_from(previous_focus);
         self.schedule_session_save();
         self.emit_event(EventEnvelope {
             event: EventKind::TabClosed,

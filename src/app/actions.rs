@@ -35,11 +35,23 @@ fn public_tab_id_for_index(ws: &crate::workspace::Workspace, tab_idx: usize) -> 
     ))
 }
 
+/// Sound/toast policy: tab-scoped.
+///
+/// Deliberately broader than [`focused_pane_is_attended`]. Read state answers
+/// "did the human look at this pane?", notification suppression answers "was
+/// this pane on screen?". A visible unfocused split therefore renders as done
+/// without firing a sound or toast.
 pub fn active_tab_suppresses_notifications(
     is_active_tab: bool,
     outer_terminal_focus: Option<bool>,
 ) -> bool {
     is_active_tab && outer_terminal_focus != Some(false)
+}
+
+/// Read-state policy: pane-exact. `None` focus means the terminal does not
+/// report focus, which is treated as attended for compatibility.
+fn focused_pane_is_attended(is_focused_pane: bool, outer_terminal_focus: Option<bool>) -> bool {
+    is_focused_pane && outer_terminal_focus != Some(false)
 }
 
 pub fn notification_sound_for_state_change(
@@ -236,10 +248,11 @@ impl AppState {
             pane_id,
         };
         if previous.as_ref() == Some(&target) {
+            self.finish_pane_focus_transition();
             return false;
         }
 
-        self.switch_workspace_tab(ws_idx, tab_idx);
+        self.select_workspace_tab(ws_idx, tab_idx);
         if let Some(tab) = self
             .workspaces
             .get_mut(ws_idx)
@@ -248,6 +261,7 @@ impl AppState {
             tab.layout.focus_pane(pane_id);
             self.previous_pane_focus = previous;
             self.mark_session_dirty();
+            self.finish_pane_focus_transition();
             return true;
         }
         false
@@ -384,6 +398,13 @@ impl AppState {
             .is_some_and(|tab_idx| tab_idx == self.workspaces[ws_idx].active_tab)
     }
 
+    pub(crate) fn pane_is_focused(&self, ws_idx: usize, pane_id: PaneId) -> bool {
+        self.workspaces
+            .get(ws_idx)
+            .and_then(|workspace| workspace.find_tab_index_for_pane(pane_id))
+            .is_some_and(|tab_idx| self.is_active_pane(ws_idx, tab_idx, pane_id))
+    }
+
     pub fn switch_workspace(&mut self, idx: usize) {
         if idx < self.workspaces.len() {
             let previous_focus = self.current_pane_focus_target();
@@ -400,10 +421,21 @@ impl AppState {
                 crate::logging::tab_focused(&workspace_id, &tab_id);
             }
             self.record_pane_focus_after_navigation(previous_focus);
+            self.finish_pane_focus_transition();
         }
     }
 
     pub(crate) fn switch_workspace_tab(&mut self, ws_idx: usize, tab_idx: usize) -> bool {
+        if !self.select_workspace_tab(ws_idx, tab_idx) {
+            return false;
+        }
+        self.finish_pane_focus_transition();
+        true
+    }
+
+    /// Structural workspace/tab selection only. Read state is untouched so
+    /// multi-step focus paths can acknowledge their real target afterwards.
+    pub(crate) fn select_workspace_tab(&mut self, ws_idx: usize, tab_idx: usize) -> bool {
         if ws_idx >= self.workspaces.len() {
             return false;
         }
@@ -447,29 +479,69 @@ impl AppState {
             crate::logging::tab_focused(&workspace_id, &tab_id);
             self.mark_session_dirty();
             self.record_pane_focus_after_navigation(previous_focus);
+            self.finish_pane_focus_transition();
         }
     }
 
-    pub(crate) fn mark_active_tab_seen(&mut self) -> bool {
-        let Some(ws_idx) = self.active else {
+    /// Acknowledge the pane the human is actually looking at.
+    ///
+    /// Call once per focus transition, after the final focus target is
+    /// established, so intermediate selection steps never clear another pane's
+    /// unread state.
+    pub(crate) fn finish_pane_focus_transition(&mut self) -> bool {
+        let Some(target) = self.current_pane_focus_target() else {
             return false;
         };
-        let Some(tab) = self
+        let Some(ws_idx) = self
             .workspaces
-            .get_mut(ws_idx)
-            .and_then(crate::workspace::Workspace::active_tab_mut)
+            .iter()
+            .position(|ws| ws.id == target.workspace_id)
         else {
             return false;
         };
+        self.mark_pane_seen(ws_idx, target.pane_id)
+    }
 
-        let mut changed = false;
-        for pane in tab.panes.values_mut() {
-            if !pane.seen {
-                pane.seen = true;
-                changed = true;
-            }
+    /// Acknowledge only if focus actually moved. Removing a pane, tab, or
+    /// workspace can promote another pane to focused without any navigation;
+    /// those paths capture the target first and call this afterwards, so
+    /// unrelated removals leave read state alone.
+    pub(crate) fn finish_pane_focus_transition_from(
+        &mut self,
+        previous: Option<PaneFocusTarget>,
+    ) -> bool {
+        if self.current_pane_focus_target() == previous {
+            return false;
         }
-        changed
+        self.finish_pane_focus_transition()
+    }
+
+    /// Mark one pane read while the outer terminal is not explicitly
+    /// unfocused.
+    pub(crate) fn mark_pane_seen(&mut self, ws_idx: usize, pane_id: PaneId) -> bool {
+        if self.outer_terminal_focus == Some(false) {
+            return false;
+        }
+        self.acknowledge_pane(ws_idx, pane_id)
+    }
+
+    /// Mark one pane read regardless of outer terminal focus. For explicit
+    /// focus requests, which are themselves an acknowledgement.
+    pub(crate) fn acknowledge_pane(&mut self, ws_idx: usize, pane_id: PaneId) -> bool {
+        let Some(pane) = self
+            .workspaces
+            .get_mut(ws_idx)
+            .and_then(|workspace| workspace.pane_state_mut(pane_id))
+        else {
+            return false;
+        };
+        if pane.seen {
+            return false;
+        }
+        pane.seen = true;
+        self.pending_agent_notifications.remove(&pane_id);
+        self.mark_session_dirty();
+        true
     }
 
     pub fn move_workspace(&mut self, source_idx: usize, insert_idx: usize) -> bool {
@@ -673,6 +745,9 @@ impl AppState {
             return;
         }
         self.mark_session_dirty();
+        // Removing a workspace promotes another workspace's focused pane
+        // without explicit navigation; acknowledge that survivor afterwards.
+        let previous_focus = self.current_pane_focus_target();
 
         let mut terminal_ids = Vec::new();
         let mut pane_ids = Vec::new();
@@ -706,6 +781,7 @@ impl AppState {
                 self.selected = self.workspaces.len() - 1;
             }
             self.active = Some(self.selected);
+            self.finish_pane_focus_transition_from(previous_focus);
         }
     }
 }
@@ -959,6 +1035,7 @@ impl AppState {
         }
 
         self.mark_session_dirty();
+        let previous_focus = self.current_pane_focus_target();
         let terminal_ids = active
             .and_then(|i| {
                 self.workspaces
@@ -983,6 +1060,7 @@ impl AppState {
             self.close_selected_workspace();
         } else {
             self.remove_unattached_terminal_ids(terminal_ids);
+            self.finish_pane_focus_transition_from(previous_focus);
         }
         false
     }
@@ -1016,6 +1094,7 @@ impl AppState {
             return false;
         }
         if let Some(ws_idx) = self.active {
+            let previous_focus = self.current_pane_focus_target();
             let terminal_ids = self
                 .workspaces
                 .get(ws_idx)
@@ -1036,6 +1115,7 @@ impl AppState {
             self.remove_plugin_pane_records(pane_ids);
             self.remove_unattached_terminal_ids(terminal_ids);
             crate::logging::tab_closed(&workspace_id, &closing_tab_id);
+            self.finish_pane_focus_transition_from(previous_focus);
         }
         false
     }
@@ -1833,9 +1913,10 @@ impl AppState {
         change: &EffectiveStateChange,
         suppress_completion: bool,
     ) -> Option<bool> {
-        let is_active_tab = self.pane_is_in_active_tab(ws_idx, pane_id);
-        let suppress_active_tab_notifications =
-            active_tab_suppresses_notifications(is_active_tab, self.outer_terminal_focus);
+        let pane_is_attended = focused_pane_is_attended(
+            self.pane_is_focused(ws_idx, pane_id),
+            self.outer_terminal_focus,
+        );
         let pane = self.workspaces[ws_idx]
             .tabs
             .iter_mut()
@@ -1844,7 +1925,7 @@ impl AppState {
         if change.state != AgentState::Idle {
             pane.seen = true;
         } else if !suppress_completion && is_completion_transition(change) {
-            pane.seen = suppress_active_tab_notifications;
+            pane.seen = pane_is_attended;
         }
         let seen = pane.seen;
 
@@ -2071,6 +2152,7 @@ impl AppState {
 
         let pane_terminal_id = self.terminal_id_for_pane(ws_idx, pane_id);
         let workspace_terminal_ids = self.terminal_ids_for_workspace(ws_idx);
+        let previous_focus = self.current_pane_focus_target();
         self.pane_id_aliases.retain(|_, alias| *alias != pane_id);
         self.public_pane_id_aliases
             .retain(|_, alias| *alias != pane_id);
@@ -2118,6 +2200,7 @@ impl AppState {
         } else {
             self.remove_unattached_terminal_ids(pane_terminal_id);
         }
+        self.finish_pane_focus_transition_from(previous_focus);
     }
 }
 
@@ -2771,6 +2854,181 @@ mod tests {
 
         state.switch_workspace(1);
         assert!(state.workspaces[1].panes.get(&id).unwrap().seen);
+    }
+
+    fn pane_seen(state: &AppState, ws_idx: usize, pane_id: PaneId) -> bool {
+        state.workspaces[ws_idx]
+            .tabs
+            .iter()
+            .find_map(|tab| tab.panes.get(&pane_id))
+            .expect("pane exists")
+            .seen
+    }
+
+    fn set_pane_seen(state: &mut AppState, ws_idx: usize, pane_id: PaneId, seen: bool) {
+        state.workspaces[ws_idx]
+            .pane_state_mut(pane_id)
+            .expect("pane exists")
+            .seen = seen;
+    }
+
+    fn finish_agent_turn(state: &mut AppState, ws_idx: usize, pane_id: PaneId) {
+        let terminal_id = state
+            .terminal_id_for_pane(ws_idx, pane_id)
+            .expect("pane has a terminal");
+        state.terminals.get_mut(&terminal_id).unwrap().state = AgentState::Working;
+        state.handle_app_event(AppEvent::StateChanged {
+            pane_id,
+            agent: Some(Agent::Pi),
+            state: AgentState::Idle,
+            visible_blocker: false,
+            visible_working: false,
+            process_exited: false,
+            observed_at: std::time::Instant::now(),
+        });
+    }
+
+    #[test]
+    fn switch_workspace_marks_only_focused_pane_seen() {
+        let mut state = app_with_workspaces(&["a", "b"]);
+        let left = state.workspaces[1].tabs[0].root_pane;
+        let right = state.workspaces[1].test_split(Direction::Horizontal);
+        state.ensure_test_terminals();
+        set_pane_seen(&mut state, 1, left, false);
+        set_pane_seen(&mut state, 1, right, false);
+
+        state.switch_workspace(1);
+
+        assert!(pane_seen(&state, 1, right), "focused pane is read");
+        assert!(!pane_seen(&state, 1, left), "visible sibling stays unread");
+        state.assert_invariants_for_test();
+    }
+
+    #[test]
+    fn switching_tabs_preserves_each_panes_seen_state() {
+        let mut state = app_with_workspaces(&["a"]);
+        let second_tab = state.workspaces[0].test_add_tab(Some("two"));
+        state.workspaces[0].switch_tab(second_tab);
+        let left = state.workspaces[0].tabs[second_tab].root_pane;
+        let right = state.workspaces[0].test_split(Direction::Horizontal);
+        state.workspaces[0].switch_tab(0);
+        state.ensure_test_terminals();
+        set_pane_seen(&mut state, 0, left, false);
+        set_pane_seen(&mut state, 0, right, false);
+
+        state.switch_tab(second_tab);
+        state.switch_tab(0);
+
+        assert!(pane_seen(&state, 0, right));
+        assert!(!pane_seen(&state, 0, left));
+    }
+
+    #[test]
+    fn unfocused_pane_completion_in_active_tab_stays_unseen_without_toast() {
+        let mut state = app_with_workspaces(&["a"]);
+        state.toast_config.delivery = crate::config::ToastDelivery::Herdr;
+        state.outer_terminal_focus = Some(true);
+        let left = state.workspaces[0].tabs[0].root_pane;
+        let _right = state.workspaces[0].test_split(Direction::Horizontal);
+        state.ensure_test_terminals();
+
+        finish_agent_turn(&mut state, 0, left);
+
+        assert!(!pane_seen(&state, 0, left), "unfocused split reads as done");
+        assert!(state.toast.is_none(), "on-screen pane does not toast");
+    }
+
+    #[test]
+    fn focused_pane_completion_counts_as_read_when_focus_is_unreported() {
+        let mut state = app_with_workspaces(&["a"]);
+        state.outer_terminal_focus = None;
+        let pane_id = state.workspaces[0].tabs[0].root_pane;
+
+        finish_agent_turn(&mut state, 0, pane_id);
+
+        assert!(pane_seen(&state, 0, pane_id));
+    }
+
+    #[test]
+    fn closing_the_focused_pane_acknowledges_the_promoted_sibling() {
+        let mut state = app_with_workspaces(&["a"]);
+        let left = state.workspaces[0].tabs[0].root_pane;
+        let _right = state.workspaces[0].test_split(Direction::Horizontal);
+        state.ensure_test_terminals();
+        set_pane_seen(&mut state, 0, left, false);
+
+        state.close_pane();
+
+        assert_eq!(state.workspaces[0].focused_pane_id(), Some(left));
+        assert!(pane_seen(&state, 0, left));
+        state.assert_invariants_for_test();
+    }
+
+    #[test]
+    fn pane_death_acknowledges_the_promoted_sibling_only() {
+        let mut state = app_with_workspaces(&["a"]);
+        let left = state.workspaces[0].tabs[0].root_pane;
+        let middle = state.workspaces[0].test_split(Direction::Horizontal);
+        let right = state.workspaces[0].test_split(Direction::Horizontal);
+        state.ensure_test_terminals();
+        for pane_id in [left, middle] {
+            set_pane_seen(&mut state, 0, pane_id, false);
+        }
+
+        state.handle_pane_died(right);
+
+        let promoted = state.workspaces[0].focused_pane_id().expect("focus moved");
+        let other = if promoted == left { middle } else { left };
+        assert!(pane_seen(&state, 0, promoted));
+        assert!(!pane_seen(&state, 0, other));
+        state.assert_invariants_for_test();
+    }
+
+    #[test]
+    fn closing_a_background_pane_does_not_acknowledge_the_focused_pane() {
+        let mut state = app_with_workspaces(&["a"]);
+        let left = state.workspaces[0].tabs[0].root_pane;
+        let right = state.workspaces[0].test_split(Direction::Horizontal);
+        state.ensure_test_terminals();
+        set_pane_seen(&mut state, 0, right, false);
+
+        state.handle_pane_died(left);
+
+        assert_eq!(state.workspaces[0].focused_pane_id(), Some(right));
+        assert!(!pane_seen(&state, 0, right));
+    }
+
+    #[test]
+    fn pane_death_while_terminal_unfocused_keeps_promoted_pane_unread() {
+        let mut state = app_with_workspaces(&["a"]);
+        state.outer_terminal_focus = Some(false);
+        let left = state.workspaces[0].tabs[0].root_pane;
+        let right = state.workspaces[0].test_split(Direction::Horizontal);
+        state.ensure_test_terminals();
+        set_pane_seen(&mut state, 0, left, false);
+
+        state.handle_pane_died(right);
+
+        assert_eq!(state.workspaces[0].focused_pane_id(), Some(left));
+        assert!(!pane_seen(&state, 0, left));
+    }
+
+    #[test]
+    fn closing_a_workspace_acknowledges_the_promoted_workspaces_focused_pane() {
+        let mut state = app_with_workspaces(&["a", "b"]);
+        let left = state.workspaces[1].tabs[0].root_pane;
+        let right = state.workspaces[1].test_split(Direction::Horizontal);
+        state.ensure_test_terminals();
+        set_pane_seen(&mut state, 1, left, false);
+        set_pane_seen(&mut state, 1, right, false);
+        state.selected = 0;
+
+        state.close_selected_workspace();
+
+        assert_eq!(state.workspaces.len(), 1);
+        assert!(pane_seen(&state, 0, right));
+        assert!(!pane_seen(&state, 0, left));
+        state.assert_invariants_for_test();
     }
 
     #[test]
