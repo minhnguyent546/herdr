@@ -3107,6 +3107,25 @@ mod tests {
     }
 
     #[test]
+    fn switch_workspace_tab_marks_only_the_tabs_focused_pane_seen() {
+        let mut state = app_with_workspaces(&["a"]);
+        let agents_tab = state.workspaces[0].test_add_tab(Some("agents"));
+        state.workspaces[0].switch_tab(agents_tab);
+        let sibling = state.workspaces[0].tabs[agents_tab].root_pane;
+        let focused = state.workspaces[0].test_split(Direction::Horizontal);
+        state.workspaces[0].switch_tab(0);
+        state.ensure_test_terminals();
+        set_pane_seen(&mut state, 0, sibling, false);
+        set_pane_seen(&mut state, 0, focused, false);
+
+        assert!(state.switch_workspace_tab(0, agents_tab));
+
+        assert_eq!(state.workspaces[0].focused_pane_id(), Some(focused));
+        assert!(pane_seen(&state, 0, focused));
+        assert!(!pane_seen(&state, 0, sibling));
+    }
+
+    #[test]
     fn switch_workspace_out_of_bounds_is_noop() {
         let mut state = app_with_workspaces(&["a"]);
         state.switch_workspace(5);

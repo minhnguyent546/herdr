@@ -331,6 +331,39 @@ mod tests {
     };
 
     #[test]
+    fn api_tab_close_acknowledges_the_promoted_tabs_focused_pane() {
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            &Config::default(),
+            crate::app::AppPolicy::TEST,
+            None,
+            api_rx,
+            crate::api::EventHub::default(),
+        );
+        let mut workspace = Workspace::test_new("tabs");
+        workspace.test_add_tab(Some("two"));
+        app.state.workspaces = vec![workspace];
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.outer_terminal_focus = Some(true);
+        app.state.ensure_test_terminals();
+        let promoted = app.state.workspaces[0].tabs[0].root_pane;
+        app.state.workspaces[0].switch_tab(1);
+        app.state.workspaces[0].tabs[0]
+            .panes
+            .get_mut(&promoted)
+            .unwrap()
+            .seen = false;
+        let closing_id = app.public_tab_id(0, 1).unwrap();
+
+        app.handle_tab_close("req".into(), TabTarget { tab_id: closing_id });
+
+        assert_eq!(app.state.workspaces[0].focused_pane_id(), Some(promoted));
+        assert!(app.state.workspaces[0].tabs[0].panes[&promoted].seen);
+        shutdown_test_runtimes(&mut app);
+    }
+
+    #[test]
     fn api_tab_close_last_tab_closes_workspace_and_emits_both_events() {
         let event_hub = crate::api::EventHub::default();
         let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
