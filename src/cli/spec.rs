@@ -536,6 +536,11 @@ fn pane_command() -> Command {
                 .arg(flag("clear")),
         )
         .subcommand(
+            Command::new("mark-unread")
+                .about("Show an idle agent's pane as done again")
+                .arg(required("pane_id", "PANE_ID")),
+        )
+        .subcommand(
             Command::new("input")
                 .about("Set pane input routing")
                 .arg(Arg::new("pane_id").value_name("PANE_ID"))
@@ -1297,6 +1302,15 @@ mod tests {
         assert!(pane
             .get_subcommands()
             .any(|subcommand| subcommand.get_name() == "wait-output"));
+        for name in ["mark-unread"] {
+            let read_state = command_path(&cmd, &["pane", name]);
+            assert!(
+                read_state
+                    .get_arguments()
+                    .any(|arg| arg.get_id() == "pane_id" && arg.is_required_set()),
+                "{name} takes a required pane id"
+            );
+        }
     }
 
     #[test]
