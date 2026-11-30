@@ -1497,6 +1497,15 @@ impl App {
                 "pane is being viewed, so it would be marked read again",
             );
         }
+        if !self.pane_terminal(ws_idx, pane_id).is_some_and(|terminal| {
+            terminal.agent_name.is_some() || terminal.effective_agent_label().is_some()
+        }) {
+            return encode_error(
+                id,
+                "pane_not_agent",
+                "only agent panes can be marked unread",
+            );
+        }
         self.state.mark_pane_unread(ws_idx, pane_id);
         encode_success(id, ResponseResult::Ok {})
     }
@@ -2439,6 +2448,17 @@ mod tests {
         (app, focused, background)
     }
 
+    /// Read panes that both run an idle agent.
+    fn app_with_read_idle_agents() -> (App, PaneId, PaneId) {
+        let (mut app, focused, background) = app_with_read_panes();
+        app.state.ensure_test_terminals();
+        for pane in [focused, background] {
+            report_worker_state(&mut app, pane, AgentState::Idle, 1);
+            app.state.workspaces[0].pane_state_mut(pane).unwrap().seen = true;
+        }
+        (app, focused, background)
+    }
+
     fn mark_unread(app: &mut App, pane_id: PaneId) -> String {
         let public_pane_id = app.public_pane_id(0, pane_id).unwrap();
         app.handle_pane_mark_unread(
@@ -2455,7 +2475,7 @@ mod tests {
 
     #[test]
     fn pane_mark_unread_clears_only_the_target_panes_read_state() {
-        let (mut app, focused, background) = app_with_read_panes();
+        let (mut app, focused, background) = app_with_read_idle_agents();
 
         let response = mark_unread(&mut app, background);
 
@@ -2483,7 +2503,7 @@ mod tests {
 
     #[test]
     fn pane_mark_unread_follows_client_attendance_not_global_focus() {
-        let (mut app, focused, background) = app_with_read_panes();
+        let (mut app, focused, background) = app_with_read_idle_agents();
         let workspace_id = app.state.workspaces[0].id.clone();
         // One shell client views the background pane; none views the
         // globally focused one.
@@ -2508,7 +2528,7 @@ mod tests {
 
     #[test]
     fn pane_mark_unread_allows_the_focused_pane_of_an_unfocused_terminal() {
-        let (mut app, focused, _) = app_with_read_panes();
+        let (mut app, focused, _) = app_with_read_idle_agents();
         app.state.outer_terminal_focus = Some(false);
 
         let response: SuccessResponse =
@@ -2516,6 +2536,19 @@ mod tests {
 
         assert!(matches!(response.result, ResponseResult::Ok {}));
         assert!(!pane_seen(&app, focused));
+    }
+
+    #[test]
+    fn pane_mark_unread_refuses_a_plain_shell() {
+        let (mut app, _, background) = app_with_read_panes();
+        app.state.ensure_test_terminals();
+
+        let error: ErrorResponse =
+            serde_json::from_str(&mark_unread(&mut app, background)).unwrap();
+
+        assert_eq!(error.error.code, "pane_not_agent");
+        assert!(pane_seen(&app, background));
+        assert!(!app.state.session_dirty);
     }
 
     #[test]

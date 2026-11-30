@@ -165,8 +165,9 @@ back to its pane menu. Right-clicking the pane frame always opens Herdr's menu.
 pane.
 
 `pane.mark_unread` clears one pane's read state, so an idle agent in it reports
-`done` again. Herdr refuses it with `pane_attended` while the pane is being
-viewed, because viewing would mark it read again. A pane is viewed when a
+`done` again. Herdr refuses it with `pane_not_agent` for a pane without an
+agent, and with `pane_attended` while the pane is being viewed, because
+viewing would mark it read again. A pane is viewed when a
 focused client shows it, or, with no client attached, when it is the focused
 pane. It does not emit `pane.agent_status_changed`. Read state is saved with
 the session; a restore keeps a pane unread only when its agent resumes.
