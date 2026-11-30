@@ -1896,11 +1896,12 @@ impl AppState {
             agent_name_changed,
             unchanged_change,
             suppress_acquisition_completion,
-            completion_reset,
+            attention_reset,
         ) = {
             let terminal = self.terminals.get_mut(&terminal_id)?;
             let previous_agent_name = terminal.agent_name.clone();
             let had_completion = terminal.last_agent_completion_seq.is_some() || !previous_seen;
+            let had_session = terminal.has_agent_session();
             let resume_revision = terminal.reported_resume_revision();
             let mutation = update(terminal);
             terminal.reconcile_reported_resume();
@@ -1909,11 +1910,15 @@ impl AppState {
                 self.session_dirty = true;
             }
             let mutation = mutation?;
-            let completion_reset = mutation.session_ref_changed
-                || mutation
-                    .effective_state_change
-                    .as_ref()
-                    .is_some_and(|change| change.previous_agent_label != change.agent_label);
+            let agent_label_changed = mutation
+                .effective_state_change
+                .as_ref()
+                .is_some_and(|change| change.previous_agent_label != change.agent_label);
+            let completion_reset = mutation.session_ref_changed || agent_label_changed;
+            // An agent's first session report names the session the user
+            // already saw; only a replaced session or agent is new to them.
+            let attention_reset =
+                agent_label_changed || (mutation.session_ref_changed && had_session);
             if completion_reset {
                 terminal.last_agent_completion_seq = None;
             }
@@ -1930,7 +1935,7 @@ impl AppState {
                 agent_name_changed,
                 unchanged_change,
                 suppress_acquisition_completion,
-                completion_reset,
+                attention_reset,
             )
         };
         let resumed_agent = mutation
@@ -1945,7 +1950,7 @@ impl AppState {
                 .pane_state(pane_id)?
                 .resuming_agent
                 .is_some_and(|agent| resumed_agent.is_none_or(|resumed| resumed == agent));
-        if completion_reset && !resume_gap {
+        if attention_reset && !resume_gap {
             self.pending_agent_notifications.remove(&pane_id);
             let pane = self.workspaces[ws_idx].pane_state_mut(pane_id)?;
             pane.resuming_agent = None;
@@ -4548,6 +4553,85 @@ mod tests {
             (pane.seen, pane.snoozed_at, pane.resuming_agent),
             (false, Some(100), None)
         );
+    }
+
+    #[test]
+    fn an_agents_first_session_report_keeps_read_and_snooze_state() {
+        type Attend = fn(&mut AppState, PaneId) -> bool;
+        /// Expected `(seen, snoozed_at)` after the first session report.
+        type Attention = (bool, Option<u64>);
+        let cases: [(&str, Attend, Attention); 2] = [
+            (
+                "snoozed while starting",
+                |state, pane_id| state.snooze_pane_at(1, pane_id, 100),
+                (true, Some(100)),
+            ),
+            (
+                "marked unread while starting",
+                |state, pane_id| state.mark_pane_unread(1, pane_id),
+                (false, None),
+            ),
+        ];
+        type FirstReport = fn(&mut AppState, PaneId);
+        let first_reports: [(&str, FirstReport); 2] = [
+            ("with a state report", |state, pane_id| {
+                report_pi_idle_session(state, pane_id, "first")
+            }),
+            // How the bundled pi integration reports it, at session start.
+            ("with a session-start report", |state, pane_id| {
+                state.handle_app_event(AppEvent::AgentSessionReported {
+                    pane_id,
+                    source: "custom:pi".into(),
+                    agent_label: "pi".into(),
+                    seq: Some(1),
+                    session_ref: crate::agent_resume::AgentSessionRef::path(pi_session_path(
+                        "first",
+                    )),
+                    session_start_source: Some("startup".into()),
+                });
+            }),
+        ];
+        for ((case, attend, expected), (report, first_report)) in cases
+            .into_iter()
+            .flat_map(|case| first_reports.map(|report| (case, report)))
+        {
+            let case = format!("{case} {report}");
+            let mut state = app_with_workspaces(&["active", "background"]);
+            state.active = Some(0);
+            let pane_id = state.workspaces[1].tabs[0].root_pane;
+            detect_agent(
+                &mut state,
+                pane_id,
+                Some(crate::detect::Agent::Pi),
+                AgentState::Idle,
+            );
+            assert!(attend(&mut state, pane_id), "{case}");
+
+            first_report(&mut state, pane_id);
+            let terminal_id = state.workspaces[1].terminal_id(pane_id).unwrap();
+            assert!(
+                state.terminals[terminal_id].has_agent_session(),
+                "{case}: the report was applied"
+            );
+            let pane = &state.workspaces[1].panes[&pane_id];
+            assert_eq!((pane.seen, pane.snoozed_at), expected, "{case}");
+
+            state.handle_app_event(AppEvent::HookStateReported {
+                pane_id,
+                source: "custom:pi".into(),
+                agent_label: "pi".into(),
+                state: AgentState::Idle,
+                message: None,
+                seq: Some(2),
+                session_ref: crate::agent_resume::AgentSessionRef::path(pi_session_path("second")),
+            });
+            let pane = &state.workspaces[1].panes[&pane_id];
+            assert_eq!(
+                (pane.seen, pane.snoozed_at),
+                (true, None),
+                "{case}: a later session is new"
+            );
+        }
     }
 
     type EndResumeGap = fn(&mut AppState, PaneId);

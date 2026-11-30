@@ -1299,6 +1299,15 @@ impl TerminalState {
             })
     }
 
+    /// Whether the pane has an agent session, by the same rule as
+    /// `current_session_identity_for_persistence`.
+    pub(crate) fn has_agent_session(&self) -> bool {
+        self.hook_authority
+            .as_ref()
+            .is_some_and(|authority| authority.session_ref.is_some())
+            || self.persisted_agent_session.is_some()
+    }
+
     fn current_session_identity_for_persistence(
         &self,
     ) -> Option<(
